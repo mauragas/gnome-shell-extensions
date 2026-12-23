@@ -176,6 +176,49 @@ export function buildProfileValidationErrors(profile) {
     return errors;
 }
 
+export const PROFILE_PATH_FIELDS = Object.freeze([
+    {field: 'sourcePath', label: 'Source'},
+    {field: 'targetPath', label: 'Target'},
+]);
+
+// Reports folders that no longer exist (e.g. after being moved) so callers can
+// flag the affected profile/field inline instead of failing a whole run.
+// `inspectPath(path)` must return 'ok', 'missing', or 'not-a-directory'.
+// Empty paths are skipped here; buildProfileValidationErrors covers those.
+export function buildProfilePathIssues(profile, inspectPath) {
+    if (typeof inspectPath !== 'function')
+        return [];
+
+    const issues = [];
+
+    for (const {field, label} of PROFILE_PATH_FIELDS) {
+        const path = profile?.[field];
+        if (!path)
+            continue;
+
+        const state = inspectPath(path);
+        if (state === 'ok')
+            continue;
+
+        const isNotDirectory = state === 'not-a-directory';
+        const actionHint = field === 'targetPath'
+            ? 'update the path in this profile, disable it, or let the helper create it on the next sync'
+            : 'update the path in this profile or disable it';
+
+        issues.push({
+            field,
+            label,
+            path,
+            state: isNotDirectory ? 'not-a-directory' : 'missing',
+            message: isNotDirectory
+                ? `${label} path is not a folder: ${path}`
+                : `${label} folder does not exist: ${path}. It may have been moved or deleted — ${actionHint}.`,
+        });
+    }
+
+    return issues;
+}
+
 export function normalizeHelperConfig(rawConfig = {}) {
     return {
         showIndicator: normalizeBoolean(rawConfig.showIndicator, true),

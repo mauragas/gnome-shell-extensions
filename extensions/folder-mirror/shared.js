@@ -254,6 +254,19 @@ export function loadSnapshotFromDisk() {
     return parseSnapshot(raw);
 }
 
+// Filesystem state for one configured profile path, for buildProfilePathIssues.
+export function inspectPathState(path) {
+    if (!path)
+        return 'missing';
+
+    if (GLib.file_test(path, GLib.FileTest.IS_DIR))
+        return 'ok';
+
+    return GLib.file_test(path, GLib.FileTest.EXISTS)
+        ? 'not-a-directory'
+        : 'missing';
+}
+
 export function formatProfileLocation(profile) {
     const sourcePath = profile?.sourcePath || 'missing source';
     const targetPath = profile?.targetPath || 'missing target';

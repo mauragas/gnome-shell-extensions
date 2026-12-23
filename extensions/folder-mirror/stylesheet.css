@@ -30,6 +30,11 @@
     color: #ff8a80;
 }
 
+.fm-profile-error {
+    color: #ff8a80;
+    font-size: 11px;
+}
+
 .fm-profile-row {
     spacing: 10px;
     padding: 4px 0;

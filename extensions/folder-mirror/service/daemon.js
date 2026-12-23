@@ -17,6 +17,7 @@ import {
     ensureDirectory,
     getCacheRoot,
     getLogFilePath,
+    inspectPathState,
     loadGlobalExcludes,
     loadHelperConfigFromSettings,
     loadProfiles,
@@ -34,6 +35,7 @@ import {
     normalizeProfiles,
 } from '../lib/profile-store.js';
 import {
+    buildProfilePathIssues,
     buildProfileValidationErrors,
     isOneWayMode,
     isTwoWayMode,
@@ -267,14 +269,35 @@ class FolderMirrorDaemon {
         });
     }
 
+    // First missing/not-a-folder problem for an active profile, if any. Kept
+    // per profile so one moved folder only flags its own config entry.
+    _getPathIssueMessage(profile) {
+        if (!profile.enabled || profile.paused)
+            return null;
+
+        return buildProfilePathIssues(profile, inspectPathState)[0]?.message ?? null;
+    }
+
     _syncRuntimeProfiles() {
         const nextRuntimeProfiles = new Map();
 
         for (const profile of this._profiles) {
             const previousEntry = this._runtimeProfiles.get(profile.id);
-            const status = this._activeRuns.has(profile.id)
-                ? 'syncing'
-                : this._deriveRestingStatus(profile, previousEntry);
+            const pathIssueMessage = this._getPathIssueMessage(profile);
+            const hadPathIssue = Boolean(previousEntry?.pathIssueMessage);
+
+            let status;
+            if (this._activeRuns.has(profile.id)) {
+                status = 'syncing';
+            } else if (pathIssueMessage) {
+                status = 'error';
+            } else if (hadPathIssue) {
+                // Folder is back (or was repointed): drop the sticky error.
+                status = this._deriveRestingStatus(profile, {...previousEntry, status: 'idle'});
+            } else {
+                status = this._deriveRestingStatus(profile, previousEntry);
+            }
+
             const nextEntry = {
                 id: profile.id,
                 name: profile.name,
@@ -285,9 +308,11 @@ class FolderMirrorDaemon {
                 paused: profile.paused,
                 watchMode: profile.watchMode,
                 status,
+                pathIssueMessage,
                 lastRunAt: previousEntry?.lastRunAt ?? null,
                 lastSuccessfulSyncAt: previousEntry?.lastSuccessfulSyncAt ?? null,
-                lastError: previousEntry?.lastError ?? null,
+                lastError: pathIssueMessage ??
+                    (hadPathIssue ? null : previousEntry?.lastError ?? null),
                 lastConflictSummary: previousEntry?.lastConflictSummary ?? null,
                 nextWatchAt: previousEntry?.nextWatchAt ?? 0,
                 consecutiveNoChangeRuns: previousEntry?.consecutiveNoChangeRuns ?? 0,
@@ -307,6 +332,35 @@ class FolderMirrorDaemon {
             const runtimeEntry = this._runtimeProfiles.get(profile.id);
             if (!runtimeEntry)
                 continue;
+
+            if (!this._activeRuns.has(profile.id)) {
+                const pathIssueMessage = this._getPathIssueMessage(profile);
+
+                if (pathIssueMessage) {
+                    if (runtimeEntry.pathIssueMessage !== pathIssueMessage ||
+                        runtimeEntry.status !== 'error' ||
+                        runtimeEntry.lastError !== pathIssueMessage) {
+                        runtimeEntry.pathIssueMessage = pathIssueMessage;
+                        runtimeEntry.status = 'error';
+                        runtimeEntry.lastError = pathIssueMessage;
+                        didChange = true;
+                    }
+                    continue;
+                }
+
+                if (runtimeEntry.pathIssueMessage) {
+                    const clearedMessage = runtimeEntry.pathIssueMessage;
+                    runtimeEntry.pathIssueMessage = null;
+                    if (runtimeEntry.lastError === clearedMessage)
+                        runtimeEntry.lastError = null;
+                    runtimeEntry.status = this._deriveRestingStatus(profile, {
+                        ...runtimeEntry,
+                        status: 'idle',
+                    });
+                    didChange = true;
+                    continue;
+                }
+            }
 
             const nextStatus = this._deriveRestingStatus(profile, runtimeEntry);
             if (runtimeEntry.status !== nextStatus) {
@@ -367,6 +421,9 @@ class FolderMirrorDaemon {
             if (this._startupTriggeredProfiles.has(profile.id))
                 continue;
 
+            if (this._getPathIssueMessage(profile))
+                continue;
+
             this._startupTriggeredProfiles.add(profile.id);
             this._invokeProfileRun(profile.id, {
                 dryRun: false,
@@ -417,6 +474,9 @@ class FolderMirrorDaemon {
                 const runtimeEntry = this._getProfileRuntimeEntry(profile.id);
                 const nextWatchAt = runtimeEntry?.nextWatchAt ?? 0;
                 if (nextWatchAt > now)
+                    continue;
+
+                if (this._getPathIssueMessage(profile))
                     continue;
 
                 if (runtimeEntry)

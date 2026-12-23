@@ -13,6 +13,7 @@ import {
     formatProfileLocation,
     getHelperSnapshot,
     getStateRoot,
+    inspectPathState,
     invokeHelperStringMethod,
     invokeHelperVoidMethod,
     loadGlobalExcludes,
@@ -40,6 +41,7 @@ import {
     CONFLICT_POLICY_LABELS,
     PROFILE_MODES,
     PROFILE_MODE_LABELS,
+    buildProfilePathIssues,
     buildProfileValidationErrors,
 } from './lib/validation.js';
 
@@ -94,23 +96,56 @@ function configureCompactSwitch(widget) {
 export default class FolderMirrorPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         this._window = window;
-        this._settings = this.getSettings(SETTINGS_SCHEMA_ID);
-        this._profiles = loadProfiles(this._settings);
-        this._globalExcludes = loadGlobalExcludes(this._settings);
-        this._selectedProfileId = this._profiles[0]?.id ?? null;
 
-        window.set_default_size(860, 760);
+        // A broken profile (e.g. its folder was moved) or a partial build
+        // failure must not take down the whole preferences window: show the
+        // problem inside the window so the profile stays editable by hand.
+        try {
+            this._settings = this.getSettings(SETTINGS_SCHEMA_ID);
+            this._profiles = loadProfiles(this._settings);
+            this._globalExcludes = loadGlobalExcludes(this._settings);
+            this._selectedProfileId = this._profiles[0]?.id ?? null;
 
-        this._buildProfilesPage(window);
-        this._buildDefaultsPage(window);
-        this._buildDiagnosticsPage(window);
+            window.set_default_size(860, 760);
 
-        this._rebuildProfilesList();
-        this._populateEditor();
-        this._populateDefaults();
+            this._buildProfilesPage(window);
+            this._buildDefaultsPage(window);
+            this._buildDiagnosticsPage(window);
+
+            this._rebuildProfilesList();
+            this._populateEditor();
+            this._populateDefaults();
+        } catch (error) {
+            console.error(`[FM prefs] preferences failed to build: ${error.message}`);
+            this._buildErrorPage(window, error);
+            return;
+        }
+
         this._refreshDiagnostics().catch(error => {
             console.error(`[FM prefs] diagnostics refresh failed: ${error.message}`);
         });
+    }
+
+    _buildErrorPage(window, error) {
+        const page = new Adw.PreferencesPage({
+            title: 'Profiles',
+            icon_name: 'folder-symbolic',
+        });
+        window.add(page);
+
+        const group = new Adw.PreferencesGroup({
+            title: 'Folder Mirror could not finish loading its settings',
+            description: 'Your saved profiles were not changed. Close this window, fix the problem below, and reopen preferences.',
+        });
+        page.add(group);
+
+        const row = new Adw.ActionRow({
+            title: 'Something went wrong while building this page',
+            subtitle: error?.message ?? String(error),
+            activatable: false,
+        });
+        row.subtitle_lines = 6;
+        group.add(row);
     }
 
     _buildProfilesPage(window) {
@@ -211,10 +246,13 @@ export default class FolderMirrorPreferences extends ExtensionPreferences {
         excludeRulesScroller.set_child(this._excludeRulesView);
         this._excludeRulesScroller = excludeRulesScroller;
 
+        this._sourcePathErrorLabel = this._createFieldErrorLabel();
+        this._targetPathErrorLabel = this._createFieldErrorLabel();
+
         let row = 0;
         this._attachEditorRow(editorGrid, row++, 'Name', this._nameEntry);
-        this._attachPathRow(editorGrid, row++, 'Source path', this._sourceEntry, 'Choose source folder');
-        this._attachPathRow(editorGrid, row++, 'Target path', this._targetEntry, 'Choose target folder');
+        this._attachPathRow(editorGrid, row++, 'Source path', this._sourceEntry, 'Choose source folder', this._sourcePathErrorLabel);
+        this._attachPathRow(editorGrid, row++, 'Target path', this._targetEntry, 'Choose target folder', this._targetPathErrorLabel);
         this._attachEditorRow(editorGrid, row++, 'Mode', this._modeDropdown);
         this._attachEditorRow(editorGrid, row++, 'Conflict policy', this._conflictPolicyDropdown);
         this._attachEditorRow(editorGrid, row++, 'Enabled', this._enabledSwitch, Gtk.Align.CENTER, false);
@@ -444,12 +482,34 @@ export default class FolderMirrorPreferences extends ExtensionPreferences {
         grid.attach(widget, 1, rowIndex, 1, 1);
     }
 
-    _attachPathRow(grid, rowIndex, title, entry, dialogTitle) {
-        const box = new Gtk.Box({spacing: 8, hexpand: true});
-        box.append(entry);
-        box.append(this._createTextButton('Browse…', () => {
+    _createFieldErrorLabel() {
+        return new Gtk.Label({
+            xalign: 0,
+            wrap: true,
+            visible: false,
+            css_classes: ['caption', 'error'],
+        });
+    }
+
+    _setFieldError(label, message) {
+        label.set_text(message ?? '');
+        label.set_visible(Boolean(message));
+    }
+
+    _attachPathRow(grid, rowIndex, title, entry, dialogTitle, errorLabel) {
+        const entryRow = new Gtk.Box({spacing: 8, hexpand: true});
+        entryRow.append(entry);
+        entryRow.append(this._createTextButton('Browse…', () => {
             this._selectFolder(dialogTitle, entry);
         }));
+
+        const box = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 4,
+            hexpand: true,
+        });
+        box.append(entryRow);
+        box.append(errorLabel);
         this._attachEditorRow(grid, rowIndex, title, box);
     }
 
@@ -549,6 +609,12 @@ export default class FolderMirrorPreferences extends ExtensionPreferences {
                 subtitle: `${PROFILE_MODE_LABELS[profile.mode]} • ${formatProfileLocation(profile)}`,
             });
             row._profileId = profile.id;
+            if (this._getProfilePathIssues(profile).length > 0) {
+                row.add_suffix(new Gtk.Label({
+                    label: 'Missing folder',
+                    css_classes: ['caption', 'error'],
+                }));
+            }
             if (profile.paused || !profile.enabled) {
                 row.add_suffix(new Gtk.Label({
                     label: 'Paused',
@@ -599,6 +665,8 @@ export default class FolderMirrorPreferences extends ExtensionPreferences {
             this._includeGitMetadataSwitch.set_active(false);
             this._globalExcludesSwitch.set_active(true);
             setTextViewText(this._excludeRulesView, '');
+            this._setFieldError(this._sourcePathErrorLabel, null);
+            this._setFieldError(this._targetPathErrorLabel, null);
             this._validationLabel.set_label('Create or select a profile to start editing.');
             this._setEditorSensitive(false);
             return;
@@ -651,17 +719,39 @@ export default class FolderMirrorPreferences extends ExtensionPreferences {
         };
     }
 
+    _getProfilePathIssues(profile) {
+        return buildProfilePathIssues(profile, inspectPathState);
+    }
+
     _renderValidation(profile) {
         const errors = buildProfileValidationErrors(profile);
+        const pathIssues = this._getProfilePathIssues(profile);
+
+        // Show a moved/deleted folder next to its own field so it can be
+        // repointed by hand; the path entries stay editable either way.
+        this._setFieldError(
+            this._sourcePathErrorLabel,
+            pathIssues.find(issue => issue.field === 'sourcePath')?.message
+        );
+        this._setFieldError(
+            this._targetPathErrorLabel,
+            pathIssues.find(issue => issue.field === 'targetPath')?.message
+        );
+
+        const problems = [...errors, ...pathIssues.map(issue => issue.message)];
         this._validationLabel.set_label(
-            errors.length > 0
-                ? `Validation: ${errors.join(' ')}`
+            problems.length > 0
+                ? `Validation: ${problems.join(' ')}`
                 : 'Validation: profile looks ready to run.'
         );
     }
 
     _saveSelectedProfile() {
         const nextProfile = this._readProfileForm();
+
+        // Only structural problems block saving. A missing folder (e.g. after
+        // a move) is shown inline next to its field instead, so the profile
+        // can be saved disabled or repointed later.
         const errors = buildProfileValidationErrors(nextProfile);
         if (errors.length > 0) {
             this._renderValidation(nextProfile);
@@ -732,6 +822,12 @@ export default class FolderMirrorPreferences extends ExtensionPreferences {
         const errors = buildProfileValidationErrors(editedProfile);
         if (errors.length > 0)
             throw new Error(errors.join(' '));
+
+        const pathIssues = this._getProfilePathIssues(editedProfile);
+        if (pathIssues.length > 0) {
+            this._renderValidation(editedProfile);
+            throw new Error(pathIssues.map(issue => issue.message).join(' '));
+        }
 
         this._profiles = replaceProfile(this._profiles, editedProfile);
         saveProfiles(this._settings, this._profiles);

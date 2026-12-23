@@ -651,6 +651,17 @@ export default class FolderMirrorExtension extends Extension {
             x_align: Clutter.ActorAlign.START,
         }));
 
+        if (profile.lastError) {
+            const firstLine = profile.lastError.split('\n').find(line => line.trim())?.trim();
+            if (firstLine) {
+                textBox.add_child(new St.Label({
+                    text: firstLine,
+                    style_class: 'fm-profile-error',
+                    x_align: Clutter.ActorAlign.START,
+                }));
+            }
+        }
+
         const actions = new St.BoxLayout({
             style_class: 'fm-profile-actions',
             x_align: Clutter.ActorAlign.END,

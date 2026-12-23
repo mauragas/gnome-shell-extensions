@@ -254,6 +254,22 @@ glib-compile-schemas --strict --dry-run ./schemas
    `-dryrun`; in that case the preferences window returns a safe preflight
    preview instead of executing a write-capable sync command
 
+### Preferences crash with "No such file or directory" for prefs.js
+
+This happens when the source directory was moved after installation: the
+symlink in `~/.local/share/gnome-shell/extensions/folder-mirror` (and the
+helper service unit) still point at the old location, so GNOME Shell cannot
+load `prefs.js` at all. Re-run `./install.sh` from the new location to repoint
+the symlink and regenerate the helper unit, then restart GNOME Shell.
+
+### A mirrored folder was moved or deleted
+
+The profile stays editable. Preferences flags the affected profile with a
+"Missing folder" badge in the profile list and shows the exact problem next
+to the Source/Target path entry; update the path (or disable the profile) and
+save. The top-bar menu and diagnostics show the same error per profile, and
+automatic runs skip broken profiles until their folders exist again.
+
 ### The preferences folder picker does not open on an older GTK stack
 
 The preferences window first tries `Gtk.FileDialog` and falls back to
