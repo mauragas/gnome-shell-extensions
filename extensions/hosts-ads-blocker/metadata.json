@@ -1,0 +1,8 @@
+{
+    "uuid": "hosts-ads-blocker",
+    "name": "Hosts Ads Blocker",
+    "description": "Aggregate ad/tracker/malware blocklists from the top bar and apply them to the system hosts file.",
+    "shell-version": ["46", "47", "48"],
+    "settings-schema": "org.gnome.shell.extensions.hosts-ads-blocker",
+    "url": "https://github.com/mauragas/gnome-shell-extensions/tree/main/extensions/hosts-ads-blocker"
+}
