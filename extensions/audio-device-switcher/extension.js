@@ -14,7 +14,6 @@ import {
     legacyNodeToken,
     looksLikeLegacyNodeName,
     makeStableKey,
-    parseStoredKey,
 } from './device-key.js';
 import {
     getAlsaHdmiMonitorMetadata,
@@ -526,10 +525,6 @@ export default class AudioDeviceSwitcher extends Extension {
         return this._alsaHdmiMetadata.get(apiAlsaPath) ?? null;
     }
 
-    _candidateMonitorLabelsForDevice(dev, direction) {
-        return this._identityLabelsForDevice(dev, direction);
-    }
-
     _isGenericInputLabel(label) {
         const normalized = this._normalizeIdentityLabel(label);
         return normalized === 'microphone' || normalized === 'analog input';
@@ -642,7 +637,7 @@ export default class AudioDeviceSwitcher extends Extension {
         if (direction !== 'output' || !this._monitorTopology?.size)
             return null;
 
-        const candidates = this._candidateMonitorLabelsForDevice(dev, direction);
+        const candidates = this._identityLabelsForDevice(dev, direction);
         if (candidates.size === 0)
             return null;
 
@@ -716,11 +711,11 @@ export default class AudioDeviceSwitcher extends Extension {
 
     _looksLikeLaptopInput(dev) {
         return this._deviceIdentityMatchesAny(dev, 'input', [
-                /\bdigital microphone\b/,
-                /\binternal\b/,
-                /\bbuilt-in\b/,
-                /\bbuilt in\b/,
-            ]);
+            /\bdigital microphone\b/,
+            /\binternal\b/,
+            /\bbuilt-in\b/,
+            /\bbuilt in\b/,
+        ]);
     }
 
     _looksLikeUsbInput(dev) {
@@ -996,22 +991,6 @@ export default class AudioDeviceSwitcher extends Extension {
         ]);
     }
 
-    _legacyNodeToken(nodeName) {
-        return legacyNodeToken(nodeName);
-    }
-
-    _looksLikeLegacyNodeName(value) {
-        return looksLikeLegacyNodeName(value);
-    }
-
-    _parseStoredKey(storedKey) {
-        return parseStoredKey(storedKey);
-    }
-
-    _isLegacyPortBasedKey(storedKey, direction) {
-        return isLegacyPortBasedKey(storedKey, direction);
-    }
-
     _stableKeyAliasesForDevice(dev, direction) {
         const aliases = new Set();
         const stableKey = this._stableKeyForDevice(dev, direction);
@@ -1085,8 +1064,8 @@ export default class AudioDeviceSwitcher extends Extension {
         if (storedKey === streamName)
             return true;
 
-        if (this._looksLikeLegacyNodeName(storedKey) && streamName &&
-            this._legacyNodeToken(storedKey) === this._legacyNodeToken(streamName)) {
+        if (looksLikeLegacyNodeName(storedKey) && streamName &&
+            legacyNodeToken(storedKey) === legacyNodeToken(streamName)) {
             return true;
         }
 
@@ -2072,7 +2051,7 @@ export default class AudioDeviceSwitcher extends Extension {
             return;
         }
 
-        if (this._isLegacyPortBasedKey(preferredSink, 'output') &&
+        if (isLegacyPortBasedKey(preferredSink, 'output') &&
             this._outputDevices.size > 0) {
             console.log('[ADS] Preferred output uses a legacy HDMI-slot identifier ' +
                 'that no longer matches the current monitor audio labels; ' +

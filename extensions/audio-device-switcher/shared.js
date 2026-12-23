@@ -297,22 +297,35 @@ export function getPipeWireAudioNodeMetadata() {
 // has restarted. Device re-enumeration is handled by the stream-added signal.
 export function restartWirePlumber() {
     return new Promise((resolve, reject) => {
+        let proc;
         try {
-            const proc = Gio.Subprocess.new(
+            proc = Gio.Subprocess.new(
                 ['systemctl', '--user', 'restart', 'wireplumber'],
                 Gio.SubprocessFlags.NONE);
-            proc.wait_async(null, (_proc, res) => {
-                try {
-                    _proc.wait_check_finish(res);
-                    console.log('[ADS] WirePlumber restarted.');
-                    resolve();
-                } catch (e) {
-                    reject(e);
-                }
-            });
         } catch (e) {
             reject(e);
+            return;
         }
+
+        // Bound the wait so a hung systemctl cannot stall the
+        // post-restart restore indefinitely.
+        const timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 15000, () => {
+            try {
+                proc.force_exit();
+            } catch {}
+            return GLib.SOURCE_REMOVE;
+        });
+
+        proc.wait_async(null, (_proc, res) => {
+            GLib.source_remove(timeoutId);
+            try {
+                _proc.wait_check_finish(res);
+                console.log('[ADS] WirePlumber restarted.');
+                resolve();
+            } catch (e) {
+                reject(e);
+            }
+        });
     });
 }
 
