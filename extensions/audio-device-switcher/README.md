@@ -65,7 +65,8 @@ This strategy is exact and reboot-safe when monitors expose distinct labels. If 
 | File                    | Description                              |
 | ----------------------- | ---------------------------------------- |
 | `extension.js`          | Panel menu, device switching, auto-apply |
-| `shared.js`             | WirePlumber restart helper               |
+| `selection.js`          | Device selection handling and menu labels |
+| `shared.js`             | Monitor/ALSA/PipeWire metadata, WirePlumber helpers |
 | `shared-pure.js`        | Pure parsing and config helpers          |
 | `device-key.js`         | Shared device-key parsing and formatting |
 | `prefs.js`              | GTK4/Adwaita preferences window          |

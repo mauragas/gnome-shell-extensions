@@ -49,6 +49,10 @@ test('WirePlumber config helpers sanitize filenames and escape SPA-JSON values',
         escapeSpaJson('Desk "Speakers"\\Line\nOut'),
         String.raw`Desk \"Speakers\"\\Line\nOut`
     );
+    assert.equal(
+        escapeSpaJson('Tab\tand\rCR'),
+        String.raw`Tab\tand\rCR`
+    );
     assert.equal(monitorKeyForNodeName('bluez_output.example-device.a2dp-sink'), 'monitor.bluez.rules');
     assert.equal(monitorKeyForNodeName('alsa_output.example-device.analog-stereo'), 'monitor.alsa.rules');
 });

@@ -120,14 +120,13 @@ function _alsaHdmiMetadataForCard(cardDirPath, cardId) {
 /**
  * Return current monitor topology keyed by connector.
  *
- * Each entry contains connector, vendor, model, serial, built-in flag,
+ * Each entry contains connector, vendor, model, built-in flag,
  * active flag, position, scale, transform, and primary status.
  *
  * @returns {Promise<Map<string, {
  *   connector: string,
  *   vendor: string,
  *   model: string,
- *   serial: string,
  *   isBuiltin: boolean,
  *   active: boolean,
  *   x: number,
@@ -172,7 +171,6 @@ export async function getMonitorTopology() {
         const connector = ident.get_child_value(0).get_string()[0];
         const vendor = ident.get_child_value(1).get_string()[0];
         const model = ident.get_child_value(2).get_string()[0];
-        const serial = ident.get_child_value(3).get_string()[0];
         const logical = connLogical.get(connector);
 
         let isBuiltin = false;
@@ -184,7 +182,6 @@ export async function getMonitorTopology() {
             connector,
             vendor,
             model,
-            serial,
             isBuiltin,
             active: !!logical,
             x: logical?.x ?? 0,
@@ -376,11 +373,11 @@ export function writeWpDisableConfig(deviceKey, match) {
             throw e;
     }
 
-        const content = buildWpDisableConfigContent({
-                nodeName,
-                nodeDescription,
-                direction,
-        });
+    const content = buildWpDisableConfigContent({
+        nodeName,
+        nodeDescription,
+        direction,
+    });
 
     const file = Gio.File.new_for_path(_configPath(deviceKey));
     file.replace_contents(

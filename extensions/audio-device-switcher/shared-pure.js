@@ -94,7 +94,9 @@ export function escapeSpaJson(value) {
     return value
         .replaceAll('\\', String.raw`\\`)
         .replaceAll('"', String.raw`\"`)
-        .replaceAll('\n', String.raw`\n`);
+        .replaceAll('\n', String.raw`\n`)
+        .replaceAll('\r', String.raw`\r`)
+        .replaceAll('\t', String.raw`\t`);
 }
 
 export function monitorKeyForNodeName(nodeName) {

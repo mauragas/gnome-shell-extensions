@@ -34,7 +34,6 @@ import {
     buildRefreshedDeviceMaps,
     getNormalMenuLegendLabel,
     handleDeviceSelection,
-    resolveUpdatedDevice,
 } from './selection.js';
 
 const MIXER_CONTROL_STATE_READY = 1;
@@ -168,23 +167,11 @@ export default class AudioDeviceSwitcher extends Extension {
                 this._scheduleRebuild();
             }),
 
-            // Active device changed — save if triggered by user click
-            c.connect('active-output-update', (_c, id) => {
-                resolveUpdatedDevice({
-                    direction: 'output',
-                    id,
-                    deviceMap: this._outputDevices,
-                    control: this._control,
-                });
+            // Active device changed — refresh the menu checkmarks
+            c.connect('active-output-update', () => {
                 this._scheduleRebuild();
             }),
-            c.connect('active-input-update', (_c, id) => {
-                resolveUpdatedDevice({
-                    direction: 'input',
-                    id,
-                    deviceMap: this._inputDevices,
-                    control: this._control,
-                });
+            c.connect('active-input-update', () => {
                 this._scheduleRebuild();
             }),
 
@@ -455,12 +442,12 @@ export default class AudioDeviceSwitcher extends Extension {
         const stream = this._streamForDevice(dev);
         const nodeMetadata = this._pipeWireMetadataForDevice(dev, direction);
         const alsaMetadata = this._alsaHdmiMetadataForDevice(dev, direction);
-    const legacyPortLabel = this._legacyPortLabelForDevice(dev, direction);
+        const legacyPortLabel = this._legacyPortLabelForDevice(dev, direction);
         add(dev.get_description?.());
         add(dev.get_origin?.());
         add(stream?.get_description?.());
         add(stream?.get_name?.());
-    add(legacyPortLabel);
+        add(legacyPortLabel);
         add(nodeMetadata?.nodeNick);
         add(nodeMetadata?.nodeDescription);
         add(nodeMetadata?.deviceProductName);
@@ -1931,13 +1918,13 @@ export default class AudioDeviceSwitcher extends Extension {
     // port may not be active. Defaults to false to avoid disrupting media
     // applications when everything is already correctly routed at startup.
     _applyPreferredSink(preferredSink, {force = false} = {}) {
-        if (this._getHiddenSet('output').has(preferredSink) ||
-            this._getDisabledSet('output').has(preferredSink)) {
+        const dev = this._findOutputDevice(preferredSink);
+        if (!dev) return; // Not present yet — _scheduleWpCheck handles the restart fallback
+        if (this._setHasDevice(this._getHiddenSet('output'), dev, 'output') ||
+            this._setHasDevice(this._getDisabledSet('output'), dev, 'output')) {
             this._logDebug(`Preferred output is hidden/disabled, skipping: ${preferredSink}`);
             return;
         }
-        const dev = this._findOutputDevice(preferredSink);
-        if (!dev) return; // Not present yet — _scheduleWpCheck handles the restart fallback
         const currentSink = this._control.get_default_sink();
         const currentSinkKey = this._stableKeyForStream(currentSink, 'output');
         if (force || currentSinkKey !== preferredSink) {
@@ -1952,13 +1939,13 @@ export default class AudioDeviceSwitcher extends Extension {
     }
 
     _applyPreferredSource(preferredSource, {force = false} = {}) {
-        if (this._getHiddenSet('input').has(preferredSource) ||
-            this._getDisabledSet('input').has(preferredSource)) {
+        const dev = this._findInputDevice(preferredSource);
+        if (!dev) return;
+        if (this._setHasDevice(this._getHiddenSet('input'), dev, 'input') ||
+            this._setHasDevice(this._getDisabledSet('input'), dev, 'input')) {
             this._logDebug(`Preferred input is hidden/disabled, skipping: ${preferredSource}`);
             return;
         }
-        const dev = this._findInputDevice(preferredSource);
-        if (!dev) return;
         const currentSource = this._control.get_default_source();
         const currentSourceKey = this._stableKeyForStream(currentSource, 'input');
         if (force || currentSourceKey !== preferredSource) {
