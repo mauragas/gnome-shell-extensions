@@ -1,0 +1,18 @@
+/* Audio Device Switcher */
+
+/* ── Active device highlight ───────────────────────────────────────────── */
+.ads-device-active .popup-menu-item-label {
+    font-weight: 600;
+}
+
+/* ── Manage mode: hidden device ────────────────────────────────────────── */
+.ads-device-hidden .popup-menu-item-label {
+    font-style: italic;
+    color: rgba(255, 255, 255, 0.5);
+}
+
+/* ── Manage mode: disabled device (WirePlumber level) ──────────────────── */
+.ads-device-disabled .popup-menu-item-label {
+    font-style: italic;
+    color: rgba(255, 255, 255, 0.3);
+}

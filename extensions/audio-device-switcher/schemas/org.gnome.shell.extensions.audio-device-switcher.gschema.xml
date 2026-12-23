@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.audio-device-switcher"
+          path="/org/gnome/shell/extensions/audio-device-switcher/">
+
+    <key name="default-sink" type="s">
+      <default>''</default>
+      <summary>Preferred output device</summary>
+      <description>Stable audio output device identifier derived from the audio origin plus the monitor/device label, with port metadata used only as a collision fallback (survives HDMI renumbering across reboots).</description>
+    </key>
+
+    <key name="default-source" type="s">
+      <default>''</default>
+      <summary>Preferred input device</summary>
+      <description>Stable audio input device identifier derived from the audio origin plus the device label, with port metadata used only as a collision fallback.</description>
+    </key>
+
+    <key name="auto-apply" type="b">
+      <default>true</default>
+      <summary>Auto-apply saved defaults</summary>
+      <description>Automatically switch to the preferred device when it connects.</description>
+    </key>
+
+    <key name="wireplumber-restart" type="b">
+      <default>true</default>
+      <summary>Restart WirePlumber on missing HDMI sinks</summary>
+      <description>Restart WirePlumber if the preferred output device does not appear shortly after a new audio device is detected (workaround for dock HDMI audio).</description>
+    </key>
+
+    <key name="hidden-outputs" type="as">
+      <default>[]</default>
+      <summary>Hidden output devices</summary>
+      <description>Stable output device identifiers hidden from the panel menu (UI-level only, devices remain active in PipeWire).</description>
+    </key>
+
+    <key name="hidden-inputs" type="as">
+      <default>[]</default>
+      <summary>Hidden input devices</summary>
+      <description>Stable input device identifiers hidden from the panel menu (UI-level only, devices remain active in PipeWire).</description>
+    </key>
+
+    <key name="disabled-outputs" type="as">
+      <default>[]</default>
+      <summary>Disabled output devices</summary>
+      <description>Entries in "device-id|description" format for output devices disabled at the WirePlumber level. These devices are removed from PipeWire on the next WirePlumber restart/login.</description>
+    </key>
+
+    <key name="disabled-inputs" type="as">
+      <default>[]</default>
+      <summary>Disabled input devices</summary>
+      <description>Entries in "device-id|description" format for input devices disabled at the WirePlumber level. These devices are removed from PipeWire on the next WirePlumber restart/login.</description>
+    </key>
+
+    <key name="stabilized-outputs" type="as">
+      <default>[]</default>
+      <summary>Stabilized output devices</summary>
+      <description>Stable output device identifiers that should keep suspend disabled and add extra ALSA headroom through a WirePlumber rule. Intended for flaky HDMI or DisplayPort monitor audio.</description>
+    </key>
+
+  </schema>
+</schemalist>
