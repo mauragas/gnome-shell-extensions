@@ -219,7 +219,7 @@ export default class AudioDevicePreferences extends ExtensionPreferences {
                     try {
                         removeWpDisableConfig(name);
                     } catch (e) {
-                        console.error(`[ADS] Failed to remove WP config for ${name}: ${e.message}`);
+                        console.error(`[ADS] Failed to remove WP config for a disabled device: ${e.message}`);
                     }
                 }
             }

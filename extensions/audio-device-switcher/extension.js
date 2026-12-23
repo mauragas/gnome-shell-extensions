@@ -233,12 +233,13 @@ export default class AudioDeviceSwitcher extends Extension {
     }
 
     disable() {
-        for (const id of this._controlSignalIds)
-            this._control.disconnect(id);
+        // Tolerate partially-initialized state if enable() failed midway.
+        for (const id of this._controlSignalIds ?? [])
+            this._control?.disconnect(id);
         this._controlSignalIds = [];
 
-        for (const id of this._settingsSignalIds)
-            this._settings.disconnect(id);
+        for (const id of this._settingsSignalIds ?? [])
+            this._settings?.disconnect(id);
         this._settingsSignalIds = [];
 
         if (this._startupTimeout) {
@@ -273,25 +274,24 @@ export default class AudioDeviceSwitcher extends Extension {
             this._indicator?.menu?.disconnect(this._menuOpenSignalId);
             this._menuOpenSignalId = null;
         }
-        if (this._monitorsChangedId !== null) {
+        if (this._monitorsChangedId != null) {
             Gio.DBus.session.signal_unsubscribe(this._monitorsChangedId);
             this._monitorsChangedId = null;
         }
 
-        this._outputDevices.clear();
-        this._inputDevices.clear();
-        this._monitorRefreshSeq++;
-        this._monitorTopology.clear();
-        this._pipeWireRefreshSeq++;
-        this._pipeWireNodeMetadata.clear();
-        this._alsaHdmiMetadata.clear();
+        this._outputDevices?.clear();
+        this._inputDevices?.clear();
+        this._monitorRefreshSeq = (this._monitorRefreshSeq ?? 0) + 1;
+        this._monitorTopology?.clear();
+        this._pipeWireRefreshSeq = (this._pipeWireRefreshSeq ?? 0) + 1;
+        this._pipeWireNodeMetadata?.clear();
+        this._alsaHdmiMetadata?.clear();
         this._lastDeviceCacheSummary = null;
         this._pendingWpRestore = null;
         this._stabilizedOutputKeys = new Set();
         this._wentThroughRestart = false;
         this._restartRestoreTriggered = false;
         this._wpRestartCount = 0;
-        this._menuOpenSignalId = null;
         this._manageMode = false;
         this._logger = null;
         this._settings = null;
@@ -1367,7 +1367,7 @@ export default class AudioDeviceSwitcher extends Extension {
             } catch (e) {
                 console.error(`[ADS] Failed to remove WP config: ${e.message}`);
             }
-            console.log(`[ADS] Re-enabled device: ${deviceKey}`);
+            this._logDebug(`[ADS] Re-enabled device: ${deviceKey}`);
             console.log('[ADS] Deferred WirePlumber restart after re-enabling device ' +
                 'to avoid interrupting active playback');
         } else if (hiddenSet.has(deviceKey)) {
@@ -1387,19 +1387,19 @@ export default class AudioDeviceSwitcher extends Extension {
                 } catch (e) {
                     console.error(`[ADS] Failed to write WP config: ${e.message}`);
                 }
-                console.log(`[ADS] Disabled device (WP level pending next restart): ${deviceKey}`);
+                this._logDebug(`[ADS] Disabled device (WP level pending next restart): ${deviceKey}`);
                 console.log('[ADS] Deferred WirePlumber restart after disabling device ' +
                     'to avoid interrupting active playback');
             } else {
                 // No PipeWire node — can't disable at WP level, cycle back to visible
                 this._removeFromStrv(hiddenKey, deviceKey);
-                console.log(`[ADS] Unhidden device (no stream): ${deviceKey}`);
+                this._logDebug(`[ADS] Unhidden device (no stream): ${deviceKey}`);
             }
         } else {
             // Visible → Hidden
             this._addToStrv(hiddenKey, deviceKey);
             this._clearPreferenceIfMatch(deviceKey, direction);
-            console.log(`[ADS] Hidden device: ${deviceKey}`);
+            this._logDebug(`[ADS] Hidden device: ${deviceKey}`);
         }
         this._buildMenu();
     }
@@ -1480,13 +1480,13 @@ export default class AudioDeviceSwitcher extends Extension {
 
         const fallbackDev = this._findFallbackDevice(direction, deviceKey);
         if (!fallbackDev) {
-            console.log(`[ADS] Current ${direction} ${deviceKey} was marked disabled, ` +
+            this._logDebug(`[ADS] Current ${direction} ${deviceKey} was marked disabled, ` +
                 `but no fallback ${direction} is available`);
             return false;
         }
 
         const fallbackKey = this._stableKeyForDevice(fallbackDev, direction);
-        console.log(`[ADS] Current ${direction} ${deviceKey} was marked disabled — ` +
+        this._logDebug(`[ADS] Current ${direction} ${deviceKey} was marked disabled — ` +
             `switching to ${fallbackKey}`);
 
         if (direction === 'output')
@@ -2049,13 +2049,20 @@ export default class AudioDeviceSwitcher extends Extension {
         const preferredSink = this._settings.get_string('default-sink');
         if (!preferredSink) return;
 
-        // Skip if preferred sink is hidden or disabled
+        const preferredDevice = this._findOutputDevice(preferredSink);
+
+        // Skip if preferred sink is hidden or disabled. The exact-key check
+        // covers devices that are currently absent; the alias-aware check
+        // covers stored keys that are legacy aliases of a live device.
         if (this._getHiddenSet('output').has(preferredSink) ||
-            this._getDisabledSet('output').has(preferredSink))
+            this._getDisabledSet('output').has(preferredSink) ||
+            (preferredDevice &&
+                (this._setHasDevice(this._getHiddenSet('output'), preferredDevice, 'output') ||
+                 this._setHasDevice(this._getDisabledSet('output'), preferredDevice, 'output'))))
             return;
 
         // Preferred sink already exists — nothing to do
-        if (this._findOutputDevice(preferredSink)) {
+        if (preferredDevice) {
             if (this._wentThroughRestart && !this._restartRestoreTriggered) {
                 this._restartRestoreTriggered = true;
                 this._logDebug('Preferred output returned after restart — forcing immediate restore');
@@ -2080,13 +2087,13 @@ export default class AudioDeviceSwitcher extends Extension {
         // Give up after 3 failed restarts to avoid an infinite loop when the
         // preferred device cannot be matched to any current live output.
         if (this._wpRestartCount >= 3) {
-            console.log(`[ADS] Preferred output "${preferredSink}" not found ` +
+            this._logDebug(`[ADS] Preferred output "${preferredSink}" not found ` +
                 `after ${this._wpRestartCount} WP restarts — giving up. ` +
                 `Select the device manually from the panel menu.`);
             return;
         }
 
-        console.log(`[ADS] Preferred output "${preferredSink}" not found ` +
+        this._logDebug(`[ADS] Preferred output "${preferredSink}" not found ` +
             `— scheduling WP restart check (5s) ` +
             `[attempt ${this._wpRestartCount + 1}/3]`);
         this._wpRestartTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000,

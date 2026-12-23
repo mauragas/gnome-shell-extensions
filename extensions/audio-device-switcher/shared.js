@@ -385,7 +385,7 @@ export function writeWpDisableConfig(deviceKey, match) {
         null, false,
         Gio.FileCreateFlags.REPLACE_DESTINATION,
         null);
-    console.log(`[ADS] Wrote WP disable config: ${_configPath(deviceKey)}`);
+    console.log('[ADS] Wrote WP disable config');
 }
 
 /**
@@ -395,7 +395,7 @@ export function removeWpDisableConfig(deviceKey) {
     const file = Gio.File.new_for_path(_configPath(deviceKey));
     try {
         file.delete(null);
-        console.log(`[ADS] Removed WP disable config: ${_configPath(deviceKey)}`);
+        console.log('[ADS] Removed WP disable config');
     } catch (e) {
         if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
             throw e;
@@ -439,7 +439,7 @@ export function writeWpStabilityConfig(deviceKey, match) {
     const file = Gio.File.new_for_path(path);
     const changed = _replaceConfigContentsIfChanged(file, content);
     if (changed)
-        console.log(`[ADS] Wrote WP stability config: ${path}`);
+        console.log('[ADS] Wrote WP stability config');
     return changed;
 }
 
@@ -453,7 +453,7 @@ export function removeWpStabilityConfig(deviceKey) {
     const file = Gio.File.new_for_path(path);
     try {
         file.delete(null);
-        console.log(`[ADS] Removed WP stability config: ${path}`);
+        console.log('[ADS] Removed WP stability config');
         return true;
     } catch (e) {
         if (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
