@@ -4,7 +4,13 @@ import Gtk from 'gi://Gtk';
 import {ExtensionPreferences}
     from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
-import {LEVELS} from './lib/hosts-status.js';
+import {
+    BLOCKED_IPS,
+    DEFAULT_LEVEL,
+    LEVELS,
+    isValidBlockedIp,
+    isValidLevel,
+} from './lib/hosts-status.js';
 import {getGeneratedHostsPath} from './shared.js';
 
 const LEVEL_DESCRIPTIONS = {
@@ -15,18 +21,24 @@ const LEVEL_DESCRIPTIONS = {
     full: 'Adds the very large extended lists. Expect some false positives.',
 };
 
-const BLOCKED_IPS = ['0.0.0.0', '127.0.0.1'];
-
 // ── Preferences window ───────────────────────────────────────────────────────
-export default class AdawayHostsPreferences extends ExtensionPreferences {
+export default class HostsAdsBlockerPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         const settings = this.getSettings(
-            'org.gnome.shell.extensions.adaway-hosts');
+            'org.gnome.shell.extensions.hosts-ads-blocker');
+
+        // Repair out-of-list values (e.g. set by hand via gsettings) so the
+        // rows below never display one value while the setting holds
+        // another; the extension also validates before running.
+        if (!isValidLevel(settings.get_string('level')))
+            settings.set_string('level', DEFAULT_LEVEL);
+        if (!isValidBlockedIp(settings.get_string('blocked-ip')))
+            settings.set_string('blocked-ip', '0.0.0.0');
 
         window.set_default_size(580, -1);
 
         const page = new Adw.PreferencesPage({
-            title: 'AdAway Hosts',
+            title: 'Hosts Ads Blocker',
             icon_name: 'network-offline-symbolic',
         });
         window.add(page);

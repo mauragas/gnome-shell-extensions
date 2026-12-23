@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Install / update the AdAway Hosts GNOME Shell extension.
+# Install / update the Hosts Ads Blocker GNOME Shell extension.
 # Creates a symlink from the GNOME extensions directory to this source folder.
 
 set -euo pipefail
 
-UUID="adaway-hosts"
+UUID="hosts-ads-blocker"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 DEST_DIR="$HOME/.local/share/gnome-shell/extensions/$UUID"
 

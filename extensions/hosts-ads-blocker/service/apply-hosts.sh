@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install or remove the AdAway Hosts managed block in the system hosts file.
+# Install or remove the Hosts Ads Blocker managed block in the system hosts file.
 #
 # Intended to be run via pkexec by the GNOME Shell extension:
 #   pkexec apply-hosts.sh apply <generated-hosts-file>
@@ -10,7 +10,7 @@
 # Applying replaces any existing managed block instead of duplicating it.
 # The hosts file is rewritten in place (same inode), preserving its
 # ownership and permissions. A one-time backup is kept next to it as
-# "<hosts>.adaway-backup" (created only if it does not already exist).
+# "<hosts>.hosts-ads-blocker-backup" (created only if it does not already exist).
 #
 # Environment:
 #   HOSTS_FILE  hosts file to modify (default: /etc/hosts). pkexec strips
@@ -21,9 +21,9 @@
 set -euo pipefail
 
 HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
-BEGIN_MARKER="# BEGIN adaway-hosts (managed block - do not edit)"
-END_MARKER="# END adaway-hosts"
-BACKUP_FILE="${HOSTS_FILE}.adaway-backup"
+BEGIN_MARKER="# BEGIN hosts-ads-blocker (managed block - do not edit)"
+END_MARKER="# END hosts-ads-blocker"
+BACKUP_FILE="${HOSTS_FILE}.hosts-ads-blocker-backup"
 
 TMP_FILE=""
 STRIPPED_FILE=""
@@ -73,6 +73,57 @@ backup_once() {
     fi
 }
 
+# Re-validate the generated file before installing it as root. This script
+# runs privileged, so it must not blindly trust its input: every entry must
+# be exactly "<blocked-ip> <hostname>" where the IP is an allowlisted
+# null-route/loopback address (0.0.0.0, 127.0.0.1, ::1, :: — kept in sync
+# with ALLOWED_BLOCKED_IPS in aggregator.py) and the hostname is a valid
+# multi-label DNS name that is not an IP literal. A tampered generated file
+# therefore cannot redirect domains to attacker-chosen IPs or smuggle
+# malformed lines into /etc/hosts. Prints the entry count on success.
+validate_generated() {
+    awk '
+        function is_ipv4(s,    n, parts, i) {
+            n = split(s, parts, /\./)
+            if (n != 4) return 0
+            for (i = 1; i <= 4; i++) {
+                if (parts[i] !~ /^[0-9]+$/ || length(parts[i]) > 3) return 0
+                if (length(parts[i]) > 1 && parts[i] ~ /^0/) return 0
+                if (parts[i] + 0 > 255) return 0
+            }
+            return 1
+        }
+        function valid_hostname(h,    n, parts, i, label) {
+            if (length(h) > 253 || is_ipv4(h)) return 0
+            n = split(h, parts, /\./)
+            if (n < 2) return 0
+            for (i = 1; i <= n; i++) {
+                label = parts[i]
+                if (length(label) < 1 || length(label) > 63) return 0
+                if (label !~ /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/) return 0
+            }
+            return 1
+        }
+        BEGIN { count = 0 }
+        /^[[:space:]]*$/ { next }
+        /^#/ { next }
+        NF != 2 {
+            print "apply-hosts: invalid line in generated file: " $0 > "/dev/stderr"
+            bad = 1; next
+        }
+        $1 != "0.0.0.0" && $1 != "127.0.0.1" && $1 != "::1" && $1 != "::" {
+            print "apply-hosts: blocked address not allowed: " $1 > "/dev/stderr"
+            bad = 1; next
+        }
+        !valid_hostname($2) {
+            print "apply-hosts: invalid hostname in generated file: " $2 > "/dev/stderr"
+            bad = 1; next
+        }
+        { count++ }
+        END { if (bad) exit 1; print count }
+    ' "$1"
+}
+
 ensure_trailing_newline() {
     local file="$1"
     if [[ -s "$file" ]] && [[ -n "$(tail -c 1 "$file" 2>/dev/null)" ]]; then
@@ -97,7 +148,8 @@ case "${1:-}" in
 
         ensure_no_unterminated_block
 
-        ENTRY_COUNT="$(grep -cE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]][^[:space:]]+' "$GENERATED" || true)"
+        ENTRY_COUNT="$(validate_generated "$GENERATED")" ||
+            die "generated hosts file contains invalid entries: $GENERATED"
         [[ "$ENTRY_COUNT" -gt 0 ]] ||
             die "generated hosts file contains no host entries: $GENERATED"
 

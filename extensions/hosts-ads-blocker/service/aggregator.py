@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AdAway Hosts Aggregator
+Hosts Ads Blocker Aggregator
 -----------------------
 Downloads multiple remote ad/tracker/malware hosts files, deduplicates all
 entries using a hash set (O(1) lookups), and writes a combined hosts file.
@@ -16,7 +16,8 @@ Usage:
     python3 aggregator.py [options]
 
 Options:
-    -i / --ip       IP address to use for all entries  (default: 0.0.0.0)
+    -i / --ip       Blocked address for all entries    (default: 0.0.0.0;
+                    one of 0.0.0.0, 127.0.0.1, ::1, ::)
     -o / --output   Output file path                   (default: ./hosts)
     -t / --threads  Concurrent download threads        (default: 16)
     -l / --level    Blocking level                     (default: normal)
@@ -31,6 +32,8 @@ import sys
 import asyncio
 import argparse
 import ipaddress
+import tempfile
+import threading
 import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
@@ -182,6 +185,23 @@ def _normalize_hostname(host: str) -> str:
     """Canonical form for dedup/output: lowercase without a trailing dot."""
     return host.lower().rstrip(".")
 
+
+def _is_valid_ip(token: str) -> bool:
+    """Return True if *token* is a syntactically valid IPv4/IPv6 literal."""
+    try:
+        ipaddress.ip_address(token)
+        return True
+    except ValueError:
+        return False
+
+
+# Blocked-entry addresses the privileged apply script will install (kept in
+# sync with BLOCKED_IPS in lib/hosts-status.js and apply-hosts.sh). Restricting
+# generated entries to null-route/loopback addresses means a tampered
+# generated file cannot redirect domains to attacker-chosen IPs. Note that
+# ``str(ip_address())`` normalizes spellings such as ``0:0:...:1`` to ``::1``.
+ALLOWED_BLOCKED_IPS = frozenset({"0.0.0.0", "127.0.0.1", "::1", "::"})
+
 # ── Parsing ────────────────────────────────────────────────────────────────────
 
 def _parse_hosts(content: str, ip: str) -> set[str]:
@@ -205,30 +225,47 @@ def _parse_hosts(content: str, ip: str) -> set[str]:
 
         parts = line.split(" ")
 
-        if len(parts) == 1:
-            # Plain domain list (no IP column)
-            hostname = _normalize_hostname(parts[0])
+        # Standard hosts format starts with an IP token (ignored, replaced
+        # with *ip*); plain domain lists have no IP column, so every token
+        # is a hostname candidate. Deciding by whether token 1 parses as an
+        # IP avoids silently dropping the first domain of a plain list.
+        candidates = parts[1:] if _is_valid_ip(parts[0]) else parts
+        for raw_hostname in candidates:
+            hostname = _normalize_hostname(raw_hostname)
             if _is_valid_hostname(hostname):
                 hosts.add(f"{ip} {hostname}")
-        else:
-            # Standard hosts format — first token is an IP, rest are hostnames
-            # (we ignore the original IP and substitute *ip*)
-            for raw_hostname in parts[1:]:
-                hostname = _normalize_hostname(raw_hostname)
-                if _is_valid_hostname(hostname):
-                    hosts.add(f"{ip} {hostname}")
 
     return hosts
 
 # ── Downloading ────────────────────────────────────────────────────────────────
 
 # Largest legitimate source (the `full` extended list) is tens of MB; cap each
-# download well above that so a broken or hostile source cannot exhaust memory.
-MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024
+# download well above that. A global budget bounds total retained content
+# across all concurrent downloads, so hostile/broken sources cannot exhaust
+# memory collectively either.
+MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_DOWNLOAD_BYTES = 512 * 1024 * 1024
 
 
-def _read_limited(stream, limit: int = MAX_DOWNLOAD_BYTES) -> str | None:
-    """Read *stream* fully and decode it, or return None if it exceeds *limit* bytes."""
+class _DownloadBudget:
+    """Thread-safe global byte budget shared by concurrent downloads."""
+
+    def __init__(self, total: int) -> None:
+        self._remaining = total
+        self._lock = threading.Lock()
+
+    def consume(self, amount: int) -> bool:
+        with self._lock:
+            if amount > self._remaining:
+                return False
+            self._remaining -= amount
+            return True
+
+
+def _read_limited(stream, limit: int = MAX_DOWNLOAD_BYTES,
+                  budget: _DownloadBudget | None = None) -> str | None:
+    """Read *stream* fully and decode it, or return None if it exceeds *limit*
+    bytes or the shared *budget* is exhausted."""
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -239,18 +276,20 @@ def _read_limited(stream, limit: int = MAX_DOWNLOAD_BYTES) -> str | None:
         total += len(chunk)
         if total > limit:
             return None
+        if budget is not None and not budget.consume(len(chunk)):
+            return None
         chunks.append(chunk)
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 
-def _download(url: str) -> tuple[str, str]:
+def _download(url: str, budget: _DownloadBudget | None = None) -> tuple[str, str]:
     """Fetch *url* and return ``(url, content)``. Returns empty string on error."""
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "adaway-hosts/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "hosts-ads-blocker/1.0"})
         with urllib.request.urlopen(req, timeout=30) as resp:
-            content = _read_limited(resp)
+            content = _read_limited(resp, budget=budget)
         if content is None:
-            print(f"  [WARN] {url}\n         exceeds {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MiB size limit; skipped",
+            print(f"  [WARN] {url}\n         exceeds per-source or total download size limit; skipped",
                   file=sys.stderr)
             return url, ""
         return url, content
@@ -261,19 +300,25 @@ def _download(url: str) -> tuple[str, str]:
 
 async def _download_all(urls: list[str], max_workers: int) -> list[tuple[str, str]]:
     """Download all *urls* concurrently, returning ``(url, content)`` pairs."""
+    budget = _DownloadBudget(MAX_TOTAL_DOWNLOAD_BYTES)
     loop = asyncio.get_running_loop()
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = [loop.run_in_executor(pool, _download, url) for url in urls]
+        futures = [loop.run_in_executor(pool, _download, url, budget) for url in urls]
         return await asyncio.gather(*futures)
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def _ip_type(value: str) -> str:
-    """argparse type for --ip: a valid IPv4/IPv6 literal, returned normalized."""
+    """argparse type for --ip: an allowlisted null-route/loopback address."""
     try:
-        return str(ipaddress.ip_address(value))
+        normalized = str(ipaddress.ip_address(value))
     except ValueError:
         raise argparse.ArgumentTypeError(f"not a valid IP address: {value!r}") from None
+    if normalized not in ALLOWED_BLOCKED_IPS:
+        allowed = ", ".join(sorted(ALLOWED_BLOCKED_IPS))
+        raise argparse.ArgumentTypeError(
+            f"blocked address must be one of: {allowed} (got {value!r})") from None
+    return normalized
 
 
 def _threads_type(value: str) -> int:
@@ -287,6 +332,11 @@ def _threads_type(value: str) -> int:
     return threads
 
 
+def _excessive_failures(failed: int, total: int) -> bool:
+    """True when a strict majority of sources failed (see _main)."""
+    return total > 0 and failed * 2 > total
+
+
 async def _main() -> None:
     parser = argparse.ArgumentParser(
         description="Aggregate ad-blocking / tracker / malware hosts files.",
@@ -297,7 +347,8 @@ async def _main() -> None:
         default="0.0.0.0",
         type=_ip_type,
         metavar="IP",
-        help="IP address assigned to every host entry",
+        help="Blocked address assigned to every host entry "
+             "(one of: 0.0.0.0, 127.0.0.1, ::1, ::)",
     )
     parser.add_argument(
         "-o", "--output",
@@ -367,6 +418,15 @@ async def _main() -> None:
               "refusing to write an empty file.", file=sys.stderr)
         sys.exit(1)
 
+    # Likewise refuse when a majority of sources failed: the result would
+    # be a small, misleading subset that silently replaces the last good
+    # file. A minority of failures still updates (recorded in the header).
+    if _excessive_failures(failed, len(sources)):
+        print(f"ERROR: {failed}/{len(sources)} sources failed (majority); "
+              "refusing to overwrite the previous file with a partial blocklist.",
+              file=sys.stderr)
+        sys.exit(1)
+
     if args.dry_run:
         print("Dry run complete — no file written.")
         return
@@ -377,20 +437,25 @@ async def _main() -> None:
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     header = (
         f"# Generated by aggregator.py  —  {timestamp}\n"
-        f"# Level: {args.level}  |  Sources: {len(sources)}  |  Unique hosts: {len(sorted_hosts):,}\n"
+        f"# Level: {args.level}  |  Sources: {len(sources)}  |  Unique hosts: {len(sorted_hosts):,}  |  Failed: {failed}\n"
         f"#\n"
     )
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    # Write atomically via a sibling temp file so an interrupted run
-    # cannot leave a truncated hosts file behind.
-    tmp_output = output.with_name(output.name + ".tmp")
+    # Write atomically via an uniquely named sibling temp file so an
+    # interrupted run (or a concurrent run) cannot leave a truncated
+    # hosts file behind or collide with another run's temp file.
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=output.parent,
+        prefix=f".{output.name}.", suffix=".tmp", delete=False)
+    tmp_path = Path(tmp.name)
     try:
-        tmp_output.write_text(header + "\n".join(sorted_hosts) + "\n", encoding="utf-8")
-        tmp_output.replace(output)
+        with tmp:
+            tmp.write(header + "\n".join(sorted_hosts) + "\n")
+        tmp_path.replace(output)
     except BaseException:
-        tmp_output.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
         raise
     print(f"Written to {output.resolve()}  ({output.stat().st_size / 1024:.1f} KB)")
 

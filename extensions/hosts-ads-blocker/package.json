@@ -1,5 +1,5 @@
 {
-  "name": "adaway-hosts-tests",
+  "name": "hosts-ads-blocker-tests",
   "private": true,
   "type": "module",
   "scripts": {

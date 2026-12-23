@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist>
-  <schema id="org.gnome.shell.extensions.adaway-hosts"
-          path="/org/gnome/shell/extensions/adaway-hosts/">
+  <schema id="org.gnome.shell.extensions.hosts-ads-blocker"
+          path="/org/gnome/shell/extensions/hosts-ads-blocker/">
 
     <key name="level" type="s">
       <default>'normal'</default>
@@ -12,7 +12,7 @@
     <key name="blocked-ip" type="s">
       <default>'0.0.0.0'</default>
       <summary>Blocked host address</summary>
-      <description>IP address assigned to every blocked host entry (0.0.0.0 null-routes, 127.0.0.1 redirects to loopback).</description>
+      <description>Address assigned to every blocked host entry. Allowlisted values: 0.0.0.0 (null-route), 127.0.0.1 and ::1 (loopback), :: (unspecified).</description>
     </key>
 
     <key name="threads" type="i">

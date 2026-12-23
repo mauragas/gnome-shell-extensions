@@ -2,7 +2,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 import {
-    hasManagedBlock,
+    ManagedBlockScanner,
     parseGeneratedHeader,
 } from './lib/hosts-status.js';
 
@@ -13,7 +13,7 @@ const HEADER_READ_BYTES = 8192;
 
 export function getGeneratedHostsPath() {
     return GLib.build_filenamev([
-        GLib.get_user_cache_dir(), 'adaway-hosts', 'hosts',
+        GLib.get_user_cache_dir(), 'hosts-ads-blocker', 'hosts',
     ]);
 }
 
@@ -28,10 +28,19 @@ export function getApplyScriptPath(extensionPath) {
 // ── Subprocess helpers ───────────────────────────────────────────────────────
 
 // Subprocesses currently in flight, so disable() can stop a long update
-// instead of leaving it running orphaned inside GNOME Shell.
+// instead of leaving it running orphaned inside GNOME Shell. pkexec
+// processes are tracked separately and deliberately not force-killed:
+// once authentication succeeds pkexec has exec'd apply-hosts.sh as root,
+// and killing the unprivileged pkexec wrapper from here would neither
+// stop that root child nor be able to signal it — it would only risk
+// orphaning it mid-write. pkexec operations are short and auth-bound
+// (cancel at the prompt, or they finish within moments), so they are
+// left to complete/cancel on their own; direct children such as the
+// aggregator are force-killed.
 const activeSubprocesses = new Set();
+const pkexecSubprocesses = new Set();
 
-/** Terminate every subprocess started via runCommandAsync(), if any. */
+/** Terminate in-flight non-pkexec subprocesses, if any (see above). */
 export function terminateActiveSubprocesses() {
     for (const proc of [...activeSubprocesses]) {
         try {
@@ -61,9 +70,10 @@ export function runCommandAsync(argv) {
             return;
         }
 
-        activeSubprocesses.add(proc);
+        (argv[0] === 'pkexec' ? pkexecSubprocesses : activeSubprocesses).add(proc);
         proc.communicate_utf8_async(null, null, (_proc, res) => {
             activeSubprocesses.delete(_proc);
+            pkexecSubprocesses.delete(_proc);
             try {
                 const [, stdout, stderr] = _proc.communicate_utf8_finish(res);
                 resolve({
@@ -154,17 +164,57 @@ function readFilePrefixAsync(file, maxBytes) {
     });
 }
 
-function readWholeFileAsync(file) {
+function openFileAsync(file) {
     return new Promise((resolve, reject) => {
-        file.load_contents_async(null, (f, res) => {
+        file.read_async(GLib.PRIORITY_DEFAULT, null, (f, res) => {
             try {
-                const [, contents] = f.load_contents_finish(res);
-                resolve(new TextDecoder().decode(contents));
+                resolve(f.read_finish(res));
             } catch (e) {
                 reject(e);
             }
         });
     });
+}
+
+function readChunkAsync(stream, maxBytes) {
+    return new Promise((resolve, reject) => {
+        stream.read_bytes_async(maxBytes, GLib.PRIORITY_DEFAULT, null, (s, res) => {
+            try {
+                resolve(s.read_bytes_finish(res));
+            } catch (e) {
+                reject(e);
+            }
+        });
+    });
+}
+
+// The applied block can make /etc/hosts tens of MB; scan it in chunks
+// (stopping at the END marker) instead of loading the whole file.
+const HOSTS_SCAN_CHUNK_BYTES = 64 * 1024;
+
+async function fileHasManagedBlockAsync(path) {
+    const stream = await openFileAsync(Gio.File.new_for_path(path));
+    const scanner = new ManagedBlockScanner();
+    const decoder = new TextDecoder();
+    try {
+        while (!scanner.found) {
+            const bytes = await readChunkAsync(stream, HOSTS_SCAN_CHUNK_BYTES);
+            if (bytes.get_size() === 0)
+                break;
+            scanner.push(decoder.decode(bytes.get_data(), {stream: true}));
+        }
+        if (!scanner.found) {
+            scanner.push(decoder.decode());
+            scanner.finish();
+        }
+        return scanner.found;
+    } finally {
+        try {
+            stream.close(null);
+        } catch {
+            // Stream already closed or broken — nothing to clean up.
+        }
+    }
 }
 
 /**
@@ -179,6 +229,7 @@ export async function getGeneratedStatus() {
         level: null,
         sources: null,
         uniqueHosts: null,
+        failedSources: null,
         generatedAt: null,
     };
 
@@ -191,11 +242,10 @@ export async function getGeneratedStatus() {
     }
 }
 
-/** Whether the managed AdAway block is present in the system hosts file. */
+/** Whether the managed Hosts Ads Blocker block is present in the system hosts file. */
 export async function getSystemHostsApplied() {
     try {
-        const text = await readWholeFileAsync(Gio.File.new_for_path(SYSTEM_HOSTS_PATH));
-        return hasManagedBlock(text);
+        return await fileHasManagedBlockAsync(SYSTEM_HOSTS_PATH);
     } catch {
         return false;
     }

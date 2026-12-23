@@ -1,14 +1,17 @@
 """Unit tests for service/aggregator.py (no network access required)."""
 
 import argparse
+import asyncio
 import importlib.util
 import io
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 _AGGREGATOR_PATH = (
     pathlib.Path(__file__).resolve().parent.parent / "service" / "aggregator.py"
@@ -98,6 +101,21 @@ class TestParseHosts(unittest.TestCase):
             agg._parse_hosts(content, "0.0.0.0"), {"0.0.0.0 ads.example.com"}
         )
 
+    def test_plain_list_multiple_domains_per_line(self):
+        # First token is not an IP, so no token may be dropped as an
+        # assumed IP column.
+        content = "ads.example.com tracker.example.net\n"
+        self.assertEqual(
+            agg._parse_hosts(content, "0.0.0.0"),
+            {"0.0.0.0 ads.example.com", "0.0.0.0 tracker.example.net"},
+        )
+
+    def test_non_ip_first_token_is_treated_as_hostname_candidate(self):
+        content = "not-an-ip ads.example.com\n"
+        self.assertEqual(
+            agg._parse_hosts(content, "0.0.0.0"), {"0.0.0.0 ads.example.com"}
+        )
+
     def test_multiple_hostnames_on_one_line(self):
         content = "0.0.0.0 a.example.com b.example.com\n"
         self.assertEqual(
@@ -149,6 +167,17 @@ class TestArgumentValidation(unittest.TestCase):
         self.assertEqual(agg._ip_type("0.0.0.0"), "0.0.0.0")
         self.assertEqual(agg._ip_type("127.0.0.1"), "127.0.0.1")
         self.assertEqual(agg._ip_type("::1"), "::1")
+        self.assertEqual(agg._ip_type("::"), "::")
+        # Expanded IPv6 spellings normalize to the allowlisted form.
+        self.assertEqual(agg._ip_type("0:0:0:0:0:0:0:1"), "::1")
+
+    def test_non_allowlisted_ips_rejected(self):
+        # Valid IP literals, but not null-route/loopback: the privileged
+        # apply script refuses to install redirect entries.
+        for value in ["8.8.8.8", "192.168.1.1", "6.6.6.6", "2001:db8::1"]:
+            with self.subTest(value=value):
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    agg._ip_type(value)
 
     def test_invalid_ips_rejected(self):
         for value in ["", "not-an-ip", "999.1.1.1", "0.0.0.0\n127.0.0.1 evil.example.com", "0.0.0.0 extra"]:
@@ -175,12 +204,77 @@ class TestReadLimited(unittest.TestCase):
     def test_over_limit_returns_none(self):
         self.assertIsNone(agg._read_limited(io.BytesIO(b"x" * 64), limit=16))
 
+    def test_global_budget_exhaustion_returns_none(self):
+        budget = agg._DownloadBudget(4)
+        self.assertIsNone(
+            agg._read_limited(io.BytesIO(b"x" * 32), limit=1024, budget=budget))
+
+    def test_budget_is_shared_across_downloads(self):
+        budget = agg._DownloadBudget(8)
+        self.assertEqual(
+            agg._read_limited(io.BytesIO(b"abcd"), limit=1024, budget=budget), "abcd")
+        self.assertIsNone(
+            agg._read_limited(io.BytesIO(b"12345"), limit=1024, budget=budget))
+
+
+class TestExcessiveFailures(unittest.TestCase):
+    def test_threshold(self):
+        self.assertFalse(agg._excessive_failures(0, 28))
+        self.assertFalse(agg._excessive_failures(14, 28))
+        self.assertTrue(agg._excessive_failures(15, 28))
+        self.assertTrue(agg._excessive_failures(1, 1))
+        self.assertFalse(agg._excessive_failures(0, 0))
+
+
+class TestMainRefusal(unittest.TestCase):
+    """_main must not clobber the previous file on majority failure."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.output = pathlib.Path(self._tmp.name) / "hosts"
+        self.output.write_text("previous good content\n", encoding="utf-8")
+
+    def _run_main(self, results):
+        urls = [url for url, _ in results]
+        argv = ["aggregator.py", "--output", str(self.output)]
+        download_all = mock.AsyncMock(return_value=results)
+        with mock.patch.object(agg, "get_sources", return_value=urls), \
+                mock.patch.object(agg, "_download_all", download_all), \
+                mock.patch.object(sys, "argv", argv):
+            asyncio.run(agg._main())
+
+    def test_majority_failure_refuses_and_preserves_output(self):
+        results = [
+            ("https://a.example/hosts", "0.0.0.0 ads.example.com\n"),
+            ("https://b.example/hosts", ""),
+            ("https://c.example/hosts", ""),
+            ("https://d.example/hosts", ""),
+        ]
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_main(results)
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertEqual(self.output.read_text(encoding="utf-8"),
+                         "previous good content\n")
+
+    def test_minority_failure_writes_and_records_failed_count(self):
+        results = [
+            ("https://a.example/hosts", "0.0.0.0 ads.example.com\n"),
+            ("https://b.example/hosts", ""),
+            ("https://c.example/hosts", "0.0.0.0 tracker.example.net\n"),
+            ("https://d.example/hosts", "0.0.0.0 other.example.org\n"),
+        ]
+        self._run_main(results)
+        written = self.output.read_text(encoding="utf-8")
+        self.assertIn("Failed: 1", written)
+        self.assertIn("0.0.0.0 ads.example.com", written)
+
 
 _APPLY_SCRIPT = (
     pathlib.Path(__file__).resolve().parent.parent / "service" / "apply-hosts.sh"
 )
-_BEGIN = "# BEGIN adaway-hosts (managed block - do not edit)"
-_END = "# END adaway-hosts"
+_BEGIN = "# BEGIN hosts-ads-blocker (managed block - do not edit)"
+_END = "# END hosts-ads-blocker"
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash not available")
@@ -249,6 +343,43 @@ class TestApplyHostsScript(unittest.TestCase):
         result = self._run("apply", str(self.generated))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.hosts.read_text(encoding="utf-8"), orphaned)
+
+    def test_apply_rejects_redirect_ip(self):
+        # A tampered generated file must not redirect domains to
+        # attacker-chosen IPs through the privileged apply path.
+        original = self.hosts.read_text(encoding="utf-8")
+        self.generated.write_text("6.6.6.6 bank.example.com\n", encoding="utf-8")
+        result = self._run("apply", str(self.generated))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.hosts.read_text(encoding="utf-8"), original)
+
+    def test_apply_rejects_invalid_entries(self):
+        original = self.hosts.read_text(encoding="utf-8")
+        for content in [
+            "999.999.0.1 evil.example.com\n",
+            "8.8.8.8 evil.example.com\n",
+            "0.0.0.0 under_score.example.com\n",
+            "0.0.0.0 localhost\n",
+            "0.0.0.0 1.2.3.4\n",
+            "0.0.0.0 ads.example.com extra.example.com\n",
+            "ads.example.com\n",
+        ]:
+            with self.subTest(content=content):
+                self.generated.write_text(content, encoding="utf-8")
+                result = self._run("apply", str(self.generated))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.hosts.read_text(encoding="utf-8"), original)
+
+    def test_apply_accepts_loopback_and_ipv6_entries(self):
+        self.generated.write_text(
+            "::1 ads.example.com\n127.0.0.1 tracker.example.net\n",
+            encoding="utf-8",
+        )
+        result = self._run("apply", str(self.generated))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        applied = self.hosts.read_text(encoding="utf-8")
+        self.assertIn("::1 ads.example.com", applied)
+        self.assertIn("127.0.0.1 tracker.example.net", applied)
 
     def test_remove_rejects_unterminated_existing_block(self):
         orphaned = (

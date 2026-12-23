@@ -5,7 +5,11 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-import {formatCount} from './lib/hosts-status.js';
+import {
+    formatCount,
+    isValidBlockedIp,
+    isValidLevel,
+} from './lib/hosts-status.js';
 import {
     getGeneratedHostsPath,
     getGeneratedStatus,
@@ -16,10 +20,10 @@ import {
 } from './shared.js';
 
 const PANEL_MENU_ALIGNMENT = 0.5;
-const SETTINGS_SCHEMA = 'org.gnome.shell.extensions.adaway-hosts';
+const SETTINGS_SCHEMA = 'org.gnome.shell.extensions.hosts-ads-blocker';
 
 // ── Extension class ──────────────────────────────────────────────────────────
-export default class AdawayHostsExtension extends Extension {
+export default class HostsAdsBlockerExtension extends Extension {
     enable() {
         this._settings = this.getSettings(SETTINGS_SCHEMA);
         this._indicator = new PanelMenu.Button(
@@ -114,7 +118,7 @@ export default class AdawayHostsExtension extends Extension {
             // A failure caused by disable() terminating the subprocess has
             // no live indicator left to report to.
             if (this._indicator) {
-                console.error(`[AdAway Hosts] ${e.message}`);
+                console.error(`[Hosts Ads Blocker] ${e.message}`);
                 this._actionMessage = e.message;
             }
         } finally {
@@ -124,13 +128,26 @@ export default class AdawayHostsExtension extends Extension {
     }
 
     _updateBlocklists() {
-        return this._runAction('Blocklists updated', () => runAggregator({
-            extensionPath: this.path,
-            level: this._settings.get_string('level'),
-            ip: this._settings.get_string('blocked-ip'),
-            threads: this._settings.get_int('threads'),
-            outputPath: getGeneratedHostsPath(),
-        }));
+        return this._runAction('Blocklists updated', async () => {
+            // Settings are plain strings; validate here so a hand-edited
+            // or stale value fails with a clear message instead of an
+            // opaque aggregator exit.
+            const level = this._settings.get_string('level');
+            if (!isValidLevel(level))
+                throw new Error(`Invalid blocking level "${level}" — pick one in Preferences`);
+
+            const ip = this._settings.get_string('blocked-ip');
+            if (!isValidBlockedIp(ip))
+                throw new Error(`Invalid blocked address "${ip}" — pick one in Preferences`);
+
+            return runAggregator({
+                extensionPath: this.path,
+                level,
+                ip,
+                threads: this._settings.get_int('threads'),
+                outputPath: getGeneratedHostsPath(),
+            });
+        });
     }
 
     _applyToSystemHosts() {
@@ -177,7 +194,7 @@ export default class AdawayHostsExtension extends Extension {
         const generated = this._generatedStatus;
         const configuredLevel = this._settings?.get_string('level') ?? 'normal';
 
-        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('AdAway Hosts'));
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Hosts Ads Blocker'));
 
         if (this._actionMessage)
             this._addStatusRow(menu, this._actionMessage);
@@ -187,6 +204,9 @@ export default class AdawayHostsExtension extends Extension {
                 `Blocked hosts: ${formatCount(generated.uniqueHosts)}`);
             this._addStatusRow(menu,
                 `Level: ${generated.level ?? configuredLevel}`);
+            if (generated.failedSources)
+                this._addStatusRow(menu,
+                    `Sources failed: ${generated.failedSources}`);
             this._addStatusRow(menu,
                 `Updated: ${generated.generatedAt ?? 'unknown'}`);
         } else {
@@ -196,7 +216,7 @@ export default class AdawayHostsExtension extends Extension {
 
         this._addStatusRow(menu,
             this._systemHostsApplied ? 'System hosts: Applied' : 'System hosts: Not applied',
-            this._systemHostsApplied ? {styleClass: 'adaway-status-applied'} : {});
+            this._systemHostsApplied ? {styleClass: 'hosts-ads-blocker-status-applied'} : {});
 
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
