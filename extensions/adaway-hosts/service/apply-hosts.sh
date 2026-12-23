@@ -50,6 +50,23 @@ strip_block() {
     ' "$src" > "$dst"
 }
 
+# True when the hosts file contains a BEGIN marker with no matching END.
+# Stripping such a block would silently drop everything below the marker,
+# so callers refuse to modify the file instead.
+has_unterminated_block() {
+    awk -v begin="$BEGIN_MARKER" -v end="$END_MARKER" '
+        $0 == begin { in_block = 1; next }
+        in_block && $0 == end { in_block = 0; next }
+        END { exit(in_block ? 0 : 1) }
+    ' "$HOSTS_FILE"
+}
+
+ensure_no_unterminated_block() {
+    if has_unterminated_block; then
+        die "found a '$BEGIN_MARKER' marker without a matching '$END_MARKER' in $HOSTS_FILE — fix the file manually before continuing"
+    fi
+}
+
 backup_once() {
     if [[ ! -e "$BACKUP_FILE" ]]; then
         cp -a "$HOSTS_FILE" "$BACKUP_FILE"
@@ -70,6 +87,15 @@ case "${1:-}" in
         GENERATED="${2:-}"
         [[ -n "$GENERATED" && -f "$GENERATED" ]] ||
             die "generated hosts file not found: ${GENERATED:-<missing argument>}"
+
+        # The generated content is installed verbatim between the markers, so
+        # it must not contain marker lines of its own: a forged END marker
+        # would hide everything after it from a later remove.
+        if grep -Fxq "$BEGIN_MARKER" "$GENERATED" || grep -Fxq "$END_MARKER" "$GENERATED"; then
+            die "generated hosts file contains a managed-block marker: $GENERATED"
+        fi
+
+        ensure_no_unterminated_block
 
         ENTRY_COUNT="$(grep -cE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]][^[:space:]]+' "$GENERATED" || true)"
         [[ "$ENTRY_COUNT" -gt 0 ]] ||
@@ -96,6 +122,8 @@ case "${1:-}" in
             echo "No managed block found in $HOSTS_FILE; nothing to remove."
             exit 0
         fi
+
+        ensure_no_unterminated_block
 
         backup_once
         TMP_FILE="$(mktemp)"

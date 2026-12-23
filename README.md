@@ -42,7 +42,7 @@ Per-extension usage and troubleshooting notes live next to the source:
 
 ## Install an extension
 
-From the extension directory you want to use:
+Install one extension from its directory (pick a single block below — do not run them all):
 
 ```bash
 cd extensions/adaway-hosts

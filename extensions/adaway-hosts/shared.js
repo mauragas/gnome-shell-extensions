@@ -27,6 +27,25 @@ export function getApplyScriptPath(extensionPath) {
 
 // ── Subprocess helpers ───────────────────────────────────────────────────────
 
+// Subprocesses currently in flight, so disable() can stop a long update
+// instead of leaving it running orphaned inside GNOME Shell.
+const activeSubprocesses = new Set();
+
+/** Terminate every subprocess started via runCommandAsync(), if any. */
+export function terminateActiveSubprocesses() {
+    for (const proc of [...activeSubprocesses]) {
+        try {
+            proc.force_exit();
+        } catch {
+            try {
+                proc.send_signal(GLib.SIGKILL);
+            } catch {
+                // Already gone — nothing left to terminate.
+            }
+        }
+    }
+}
+
 /**
  * Run a command with fixed argv (no shell) and captured output.
  * Resolves with {exitCode, stdout, stderr}.
@@ -42,7 +61,9 @@ export function runCommandAsync(argv) {
             return;
         }
 
+        activeSubprocesses.add(proc);
         proc.communicate_utf8_async(null, null, (_proc, res) => {
+            activeSubprocesses.delete(_proc);
             try {
                 const [, stdout, stderr] = _proc.communicate_utf8_finish(res);
                 resolve({
@@ -118,10 +139,15 @@ function readFilePrefixAsync(file, maxBytes) {
             stream.read_bytes_async(maxBytes, GLib.PRIORITY_DEFAULT, null, (s, r) => {
                 try {
                     const bytes = s.read_bytes_finish(r);
-                    stream.close(null);
                     resolve(bytes.get_data() ?? new Uint8Array(0));
                 } catch (e) {
                     reject(e);
+                } finally {
+                    try {
+                        stream.close(null);
+                    } catch {
+                        // Stream already closed or broken — nothing to clean up.
+                    }
                 }
             });
         });

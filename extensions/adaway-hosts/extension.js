@@ -1,4 +1,3 @@
-import GLib from 'gi://GLib';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -13,6 +12,7 @@ import {
     getSystemHostsApplied,
     runAggregator,
     runApplyScript,
+    terminateActiveSubprocesses,
 } from './shared.js';
 
 const PANEL_MENU_ALIGNMENT = 0.5;
@@ -62,6 +62,7 @@ export default class AdawayHostsExtension extends Extension {
     }
 
     disable() {
+        terminateActiveSubprocesses();
         this._statusSeq++;
 
         for (const id of this._settingsSignalIds ?? [])
@@ -110,8 +111,12 @@ export default class AdawayHostsExtension extends Extension {
             await operation();
             this._actionMessage = label;
         } catch (e) {
-            console.error(`[AdAway Hosts] ${e.message}`);
-            this._actionMessage = e.message;
+            // A failure caused by disable() terminating the subprocess has
+            // no live indicator left to report to.
+            if (this._indicator) {
+                console.error(`[AdAway Hosts] ${e.message}`);
+                this._actionMessage = e.message;
+            }
         } finally {
             this._busy = false;
             await this._refreshStatus();

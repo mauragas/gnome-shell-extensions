@@ -2,7 +2,18 @@
 
 GNOME Shell extension that aggregates multiple ad/tracker/malware `hosts` blocklists into a single deduplicated file and can apply it to the system `/etc/hosts` from the top bar.
 
-The aggregation backend is the `adaway-hosts.py` script (stdlib-only Python, no third-party dependencies), kept at `service/aggregator.py` and runnable on its own. The panel menu shows the current level, blocked-host count, last update time, and whether the managed block is applied.
+> **Not affiliated with AdAway.** This extension is an independent project and is not affiliated with or endorsed by the AdAway project (adaway.org). AdAway's hosts file is simply one of the upstream sources it aggregates.
+
+The aggregation backend is the `service/aggregator.py` script (stdlib-only Python, no third-party dependencies), runnable on its own. The panel menu shows the current level, blocked-host count, last update time, and whether the managed block is applied.
+
+## Trust and risks
+
+Read this before applying the blocklist to `/etc/hosts`:
+
+- **Third-party sources are trusted blindly.** An update downloads ~8–38 public blocklists over HTTPS (depending on level) with no integrity hashes or signatures. A compromised or malicious source could block arbitrary domains — or, once you apply it as administrator, redirect them to attacker-chosen IP addresses. Only apply updates from sources you are comfortable trusting, and prefer lower levels if unsure.
+- **False positives break sites.** Aggressive levels (`hard`, `full`) can block legitimate services. There is no built-in whitelist; to unblock a specific host, remove the managed block from the menu or edit the generated file and re-apply.
+- **Privacy.** Each update contacts every source operator from your IP address. Nothing is downloaded automatically — updates happen only when you click **Update Blocklists**, and applying requires administrator authentication.
+- **Resolver caching.** `systemd-resolved`, `nscd`, or a browser DNS cache may keep serving a previously resolved address for a while. If a blocked site still loads, flush/restart the cache or wait for the TTL to expire.
 
 ## Blocking levels
 
@@ -20,7 +31,7 @@ Levels are cumulative: each level includes all sources from all levels above it.
 
 1. **Update** downloads all sources for the configured level concurrently (Python backend), parses both standard hosts format (`<ip> <hostname>`) and plain domain lists, validates hostnames, and deduplicates entries with a hash set — typically ~1M unique blocked hosts at `normal`.
 2. The generated file is written atomically to `~/.cache/adaway-hosts/hosts` with a metadata header (level, source count, unique hosts, timestamp). A failed update (e.g. offline) never overwrites the previously generated file.
-3. **Apply to /etc/hosts** runs `service/apply-hosts.sh` via `pkexec` (administrator authentication prompt). It installs the generated blocklist between `# BEGIN adaway-hosts` / `# END adaway-hosts` markers, replacing any existing managed block instead of duplicating it. A one-time backup of the original file is kept as `/etc/hosts.adaway-backup`.
+3. **Apply to /etc/hosts** runs `service/apply-hosts.sh` via `pkexec` (administrator authentication prompt). It installs the generated blocklist between `# BEGIN adaway-hosts` / `# END adaway-hosts` markers, replacing any existing managed block instead of duplicating it. A one-time backup of the original file is kept as `/etc/hosts.adaway-backup`. As a safeguard, apply refuses a generated file containing marker lines of its own, and both apply and remove refuse to modify a hosts file with an unterminated (BEGIN without END) managed block instead of silently discarding the rest of the file.
 4. **Remove from /etc/hosts** deletes only the managed block, leaving the rest of `/etc/hosts` untouched.
 
 ## Files
@@ -62,7 +73,28 @@ gnome-extensions enable adaway-hosts
 2. Choose **Apply to /etc/hosts** and authenticate when prompted.
 3. To undo, choose **Remove from /etc/hosts**.
 
-Blocking takes effect for new connections immediately (existing connections keep their resolved addresses, as with any `/etc/hosts` change).
+Blocking takes effect for new connections immediately (existing connections keep their resolved addresses, as with any `/etc/hosts` change; resolver caches such as `systemd-resolved` or `nscd` may also need a flush/restart — see *Trust and risks*).
+
+## Uninstall and restoring `/etc/hosts`
+
+1. **Remove the managed block first:** panel menu → **Remove from /etc/hosts** (administrator authentication). This deletes only the marked block and leaves the rest of `/etc/hosts` untouched.
+2. **Disable/uninstall the extension:**
+
+   ```bash
+   gnome-extensions disable adaway-hosts
+   gnome-extensions uninstall adaway-hosts   # removes the installed copy, if packaged that way
+   ```
+
+   With the symlink installer, also remove `~/.local/share/gnome-shell/extensions/adaway-hosts`.
+3. **Optional:** delete the generated blocklist cache (`~/.cache/adaway-hosts/`).
+
+If `/etc/hosts` was damaged, restore the one-time backup taken before the first apply (`/etc/hosts.adaway-backup` — a snapshot of the file as it was before adaway-hosts first modified it, so it may predate later manual edits):
+
+```bash
+sudo install -m 644 /etc/hosts.adaway-backup /etc/hosts
+```
+
+Prefer step 1 (menu **Remove**) over restoring the backup whenever possible, since the backup does not reflect manual edits made after the first apply.
 
 ## Preferences
 
@@ -106,6 +138,6 @@ Runs the Node unit tests for the pure JS helpers and the Python unit tests for s
 ## Requirements
 
 - GNOME Shell 46, 47, or 48
-- Python 3 (standard library only)
+- Python 3.10 or newer (standard library only)
 - `pkexec` / PolicyKit for applying to `/etc/hosts`
 - Network access to the public blocklist sources when updating

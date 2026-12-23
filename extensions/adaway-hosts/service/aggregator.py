@@ -13,7 +13,7 @@ Blocking levels (cumulative — each level includes all levels below it):
   full       Adds developerdan extended list (~400K extra). Maximum coverage.
 
 Usage:
-    python adaway-hosts.py [options]
+    python3 aggregator.py [options]
 
 Options:
     -i / --ip       IP address to use for all entries  (default: 0.0.0.0)
@@ -30,6 +30,7 @@ import re
 import sys
 import asyncio
 import argparse
+import ipaddress
 import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
@@ -163,6 +164,11 @@ def _is_valid_hostname(host: str) -> bool:
     """Return True if *host* is a syntactically valid DNS hostname (not an IP)."""
     if not host or len(host) > 253:
         return False
+    try:
+        ipaddress.ip_address(host.rstrip("."))
+        return False
+    except ValueError:
+        pass
     labels = host.rstrip(".").split(".")
     if len(labels) < 2:
         return False
@@ -170,6 +176,11 @@ def _is_valid_hostname(host: str) -> bool:
         if not label or len(label) > 63 or not _LABEL_RE.match(label):
             return False
     return True
+
+
+def _normalize_hostname(host: str) -> str:
+    """Canonical form for dedup/output: lowercase without a trailing dot."""
+    return host.lower().rstrip(".")
 
 # ── Parsing ────────────────────────────────────────────────────────────────────
 
@@ -196,12 +207,14 @@ def _parse_hosts(content: str, ip: str) -> set[str]:
 
         if len(parts) == 1:
             # Plain domain list (no IP column)
-            if _is_valid_hostname(parts[0]):
-                hosts.add(f"{ip} {parts[0]}")
+            hostname = _normalize_hostname(parts[0])
+            if _is_valid_hostname(hostname):
+                hosts.add(f"{ip} {hostname}")
         else:
             # Standard hosts format — first token is an IP, rest are hostnames
             # (we ignore the original IP and substitute *ip*)
-            for hostname in parts[1:]:
+            for raw_hostname in parts[1:]:
+                hostname = _normalize_hostname(raw_hostname)
                 if _is_valid_hostname(hostname):
                     hosts.add(f"{ip} {hostname}")
 
@@ -209,12 +222,38 @@ def _parse_hosts(content: str, ip: str) -> set[str]:
 
 # ── Downloading ────────────────────────────────────────────────────────────────
 
+# Largest legitimate source (the `full` extended list) is tens of MB; cap each
+# download well above that so a broken or hostile source cannot exhaust memory.
+MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024
+
+
+def _read_limited(stream, limit: int = MAX_DOWNLOAD_BYTES) -> str | None:
+    """Read *stream* fully and decode it, or return None if it exceeds *limit* bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        # Loop: socket-backed streams may return short reads before EOF.
+        chunk = stream.read(min(1024 * 1024, limit + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def _download(url: str) -> tuple[str, str]:
     """Fetch *url* and return ``(url, content)``. Returns empty string on error."""
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "adaway-hosts/1.0"})
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return url, resp.read().decode("utf-8", errors="replace")
+            content = _read_limited(resp)
+        if content is None:
+            print(f"  [WARN] {url}\n         exceeds {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MiB size limit; skipped",
+                  file=sys.stderr)
+            return url, ""
+        return url, content
     except Exception as exc:
         print(f"  [WARN] {url}\n         {exc}", file=sys.stderr)
         return url, ""
@@ -229,6 +268,25 @@ async def _download_all(urls: list[str], max_workers: int) -> list[tuple[str, st
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
+def _ip_type(value: str) -> str:
+    """argparse type for --ip: a valid IPv4/IPv6 literal, returned normalized."""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a valid IP address: {value!r}") from None
+
+
+def _threads_type(value: str) -> int:
+    """argparse type for --threads: an integer in the schema's 1..64 range."""
+    try:
+        threads = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}") from None
+    if not 1 <= threads <= 64:
+        raise argparse.ArgumentTypeError(f"threads must be between 1 and 64: {value!r}")
+    return threads
+
+
 async def _main() -> None:
     parser = argparse.ArgumentParser(
         description="Aggregate ad-blocking / tracker / malware hosts files.",
@@ -237,6 +295,7 @@ async def _main() -> None:
     parser.add_argument(
         "-i", "--ip",
         default="0.0.0.0",
+        type=_ip_type,
         metavar="IP",
         help="IP address assigned to every host entry",
     )
@@ -248,10 +307,10 @@ async def _main() -> None:
     )
     parser.add_argument(
         "-t", "--threads",
-        type=int,
+        type=_threads_type,
         default=16,
         metavar="N",
-        help="Number of concurrent download threads",
+        help="Number of concurrent download threads (1-64)",
     )
     parser.add_argument(
         "-l", "--level",
@@ -317,7 +376,7 @@ async def _main() -> None:
 
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     header = (
-        f"# Generated by adaway-hosts.py  —  {timestamp}\n"
+        f"# Generated by aggregator.py  —  {timestamp}\n"
         f"# Level: {args.level}  |  Sources: {len(sources)}  |  Unique hosts: {len(sorted_hosts):,}\n"
         f"#\n"
     )
