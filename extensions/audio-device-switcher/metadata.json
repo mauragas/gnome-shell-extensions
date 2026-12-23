@@ -1,0 +1,8 @@
+{
+    "uuid": "audio-device-switcher",
+    "name": "Audio Device Switcher",
+    "description": "Select and persist default audio output/input devices from the top bar. Auto-applies saved defaults when devices reconnect.",
+    "shell-version": ["46", "47", "48"],
+    "settings-schema": "org.gnome.shell.extensions.audio-device-switcher",
+    "url": "https://github.com/mauragas/gnome-shell-extensions/tree/main/extensions/audio-device-switcher"
+}

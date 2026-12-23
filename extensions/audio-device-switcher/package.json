@@ -1,0 +1,9 @@
+{
+  "name": "audio-device-switcher-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "test:live": "ADS_REAL_AUDIO_TESTS=1 node --test"
+  }
+}
