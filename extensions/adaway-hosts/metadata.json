@@ -1,0 +1,8 @@
+{
+    "uuid": "adaway-hosts",
+    "name": "AdAway Hosts",
+    "description": "Aggregate ad/tracker/malware blocklists from the top bar and apply them to the system hosts file.",
+    "shell-version": ["46", "47", "48"],
+    "settings-schema": "org.gnome.shell.extensions.adaway-hosts",
+    "url": "https://github.com/mauragas/gnome-shell-extensions/tree/main/extensions/adaway-hosts"
+}

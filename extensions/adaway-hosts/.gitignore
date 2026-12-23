@@ -1,0 +1,6 @@
+# Generated blocklist (created on update; normally written to the user cache)
+hosts
+hosts.tmp
+
+# Python bytecode from local test runs
+__pycache__/

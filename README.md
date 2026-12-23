@@ -26,6 +26,7 @@ Supporting files such as `prefs.js`, `shared.js`, `lib/`, `ui/`, `tests/`, and a
 
 | Extension | UUID | GNOME Shell | Folder | Notes |
 | --- | --- | --- | --- | --- |
+| AdAway Hosts | `adaway-hosts` | 46–48 | `extensions/adaway-hosts/` | Aggregate ad/tracker/malware blocklists and apply them to the system hosts file |
 | Audio Device Switcher | `audio-device-switcher` | 46–48 | `extensions/audio-device-switcher/` | Select and persist default audio output/input devices from the top bar |
 | Folder Mirror | `folder-mirror` | 46–48 | `extensions/folder-mirror/` | Mirror local development folders with rsync/Unison from the top bar |
 | Monitor Layout Switcher | `monitor-layout-switcher` | 46–48 | `extensions/monitor-layout-switcher/` | Switch between saved multi-monitor layouts from the top bar |
@@ -33,6 +34,7 @@ Supporting files such as `prefs.js`, `shared.js`, `lib/`, `ui/`, `tests/`, and a
 
 Per-extension usage and troubleshooting notes live next to the source:
 
+- [`extensions/adaway-hosts/README.md`](extensions/adaway-hosts/README.md)
 - [`extensions/audio-device-switcher/README.md`](extensions/audio-device-switcher/README.md)
 - [`extensions/folder-mirror/README.md`](extensions/folder-mirror/README.md)
 - [`extensions/monitor-layout-switcher/README.md`](extensions/monitor-layout-switcher/README.md)
@@ -43,6 +45,11 @@ Per-extension usage and troubleshooting notes live next to the source:
 From the extension directory you want to use:
 
 ```bash
+cd extensions/adaway-hosts
+./install.sh
+
+# or
+
 cd extensions/audio-device-switcher
 ./install.sh
 
