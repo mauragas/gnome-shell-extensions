@@ -14,6 +14,7 @@ import {
     legacyNodeToken,
     looksLikeLegacyNodeName,
     makeStableKey,
+    parseStoredKey,
 } from './device-key.js';
 import {
     getAlsaHdmiMonitorMetadata,
@@ -103,6 +104,7 @@ export default class AudioDeviceSwitcher extends Extension {
         this._restartRestoreTriggered = false;
         this._wpRestartCount = 0;
         this._manageMode = false;
+        this._preferredSinkIsBluetooth = false;
         this._logger = createTaggedLogger({
             prefix: 'ADS',
             debugEnabled: DEBUG_LOGS,
@@ -303,6 +305,7 @@ export default class AudioDeviceSwitcher extends Extension {
         this._restartRestoreTriggered = false;
         this._wpRestartCount = 0;
         this._manageMode = false;
+        this._preferredSinkIsBluetooth = false;
         this._logger = null;
         this._settings = null;
         this._control = null;
@@ -1016,6 +1019,33 @@ export default class AudioDeviceSwitcher extends Extension {
         ]);
     }
 
+    _bluetoothMacForDevice(dev, direction) {
+        const pattern = /^bluez_(?:output|input)\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})\b/;
+        const streamName = this._streamForDevice(dev)?.get_name?.() ?? '';
+        let match = streamName.match(pattern);
+
+        if (!match) {
+            const nodeName =
+                this._pipeWireMetadataForDevice(dev, direction)?.nodeName ?? '';
+            match = nodeName.match(pattern);
+        }
+
+        return match ? match[1].toUpperCase().replaceAll('_', ':') : '';
+    }
+
+    _isBluetoothDevice(dev, direction) {
+        return !!this._bluetoothMacForDevice(dev, direction);
+    }
+
+    _preferredSinkLooksBluetooth(storedKey) {
+        const parts = parseStoredKey(storedKey);
+        if (parts.has('bluez'))
+            return true;
+
+        const name = this._normalizeIdentityLabel(parts.get('name') ?? '');
+        return name === 'headset' || name === 'handsfree';
+    }
+
     _stableKeyAliasesForDevice(dev, direction) {
         const aliases = new Set();
         const stableKey = this._stableKeyForDevice(dev, direction);
@@ -1073,6 +1103,25 @@ export default class AudioDeviceSwitcher extends Extension {
         ]);
         if (wpDescriptionKey)
             aliases.add(wpDescriptionKey);
+
+        // Bluetooth labels depend on the active profile: the same headset
+        // is 'Headset' in HFP mode and by product name in A2DP mode, so a
+        // stored key from one mode must still match in the other. The MAC
+        // address and PipeWire node description are profile-invariant.
+        const bluetoothMac = this._bluetoothMacForDevice(dev, direction);
+        if (bluetoothMac) {
+            aliases.add(this._makeStableKey([['bluez', bluetoothMac]]));
+            aliases.add(this._makeStableKey([['name', 'Headset']]));
+            aliases.add(this._makeStableKey([['name', 'Handsfree']]));
+
+            const nodeDescription =
+                this._pipeWireMetadataForDevice(dev, direction)?.nodeDescription?.trim();
+            if (nodeDescription) {
+                const nodeNameKey = this._makeStableKey([['name', nodeDescription]]);
+                if (nodeNameKey)
+                    aliases.add(nodeNameKey);
+            }
+        }
 
         return aliases;
     }
@@ -2067,6 +2116,9 @@ export default class AudioDeviceSwitcher extends Extension {
 
         // Preferred sink already exists — nothing to do
         if (preferredDevice) {
+            if (this._isBluetoothDevice(preferredDevice, 'output'))
+                this._preferredSinkIsBluetooth = true;
+
             if (this._wentThroughRestart && !this._restartRestoreTriggered) {
                 this._restartRestoreTriggered = true;
                 this._logDebug('Preferred output returned after restart — forcing immediate restore');
@@ -2082,6 +2134,18 @@ export default class AudioDeviceSwitcher extends Extension {
                 'that no longer matches the current monitor audio labels; ' +
                 'skipping WirePlumber restart. Re-select the monitor once to ' +
                 'migrate it to the new monitor-based ID.');
+            return;
+        }
+
+        // Never restart WirePlumber for a missing Bluetooth preferred
+        // output: a WP restart drops the A2DP/HFP connection and resets
+        // BlueZ profile negotiation, so restarting while the headset is
+        // (re)connecting only makes it reconnect repeatedly. Bluetooth
+        // sinks appear on their own once the profile is negotiated.
+        if (this._preferredSinkIsBluetooth ||
+            this._preferredSinkLooksBluetooth(preferredSink)) {
+            this._logDebug(`[ADS] Bluetooth preferred output "${preferredSink}" ` +
+                'not present yet — not restarting WirePlumber.');
             return;
         }
 
@@ -2112,6 +2176,13 @@ export default class AudioDeviceSwitcher extends Extension {
                     this._wentThroughRestart = false;
                     this._wpRestartCount = 0;
                     this._applyPreferredSink(preferredSink, {force});
+                    return GLib.SOURCE_REMOVE;
+                }
+
+                if (this._preferredSinkIsBluetooth ||
+                    this._preferredSinkLooksBluetooth(preferredSink)) {
+                    this._logDebug(`[ADS] Bluetooth preferred output "${preferredSink}" ` +
+                        'still not present — not restarting WirePlumber.');
                     return GLib.SOURCE_REMOVE;
                 }
 
