@@ -1104,25 +1104,6 @@ export default class AudioDeviceSwitcher extends Extension {
         if (wpDescriptionKey)
             aliases.add(wpDescriptionKey);
 
-        // Bluetooth labels depend on the active profile: the same headset
-        // is 'Headset' in HFP mode and by product name in A2DP mode, so a
-        // stored key from one mode must still match in the other. The MAC
-        // address and PipeWire node description are profile-invariant.
-        const bluetoothMac = this._bluetoothMacForDevice(dev, direction);
-        if (bluetoothMac) {
-            aliases.add(this._makeStableKey([['bluez', bluetoothMac]]));
-            aliases.add(this._makeStableKey([['name', 'Headset']]));
-            aliases.add(this._makeStableKey([['name', 'Handsfree']]));
-
-            const nodeDescription =
-                this._pipeWireMetadataForDevice(dev, direction)?.nodeDescription?.trim();
-            if (nodeDescription) {
-                const nodeNameKey = this._makeStableKey([['name', nodeDescription]]);
-                if (nodeNameKey)
-                    aliases.add(nodeNameKey);
-            }
-        }
-
         return aliases;
     }
 
