@@ -66,6 +66,13 @@ export default class AudioDeviceSwitcher extends Extension {
                     return;
 
                 this._refreshKnownDevices();
+                // Self-heal stale caches: monitor topology is otherwise only
+                // refreshed at enable()/MonitorsChanged, so an early-boot
+                // miss would otherwise stick for the whole session. The
+                // async refreshes schedule a rebuild on completion.
+                this._refreshAlsaHdmiMetadata();
+                this._refreshMonitorTopology();
+                this._refreshPipeWireNodeMetadata();
                 this._buildMenu();
             }
         );
@@ -106,14 +113,14 @@ export default class AudioDeviceSwitcher extends Extension {
 
         const c = this._control;
 
-        this._refreshAlsaHdmiMetadata();
-        this._refreshMonitorTopology();
-        this._refreshPipeWireNodeMetadata();
         this._monitorsChangedId = Gio.DBus.session.signal_subscribe(
             DISPLAY_CONFIG_IFACE, DISPLAY_CONFIG_IFACE,
             'MonitorsChanged', DISPLAY_CONFIG_PATH, null,
             Gio.DBusSignalFlags.NONE, () => this._refreshMonitorTopology()
         );
+        this._refreshAlsaHdmiMetadata();
+        this._refreshMonitorTopology();
+        this._refreshPipeWireNodeMetadata();
 
         // UIDevice signals — track available devices
         this._controlSignalIds = [
@@ -125,6 +132,7 @@ export default class AudioDeviceSwitcher extends Extension {
 
                 this._refreshKnownDevices();
                 this._refreshAlsaHdmiMetadata();
+                this._refreshMonitorTopology();
                 this._refreshPipeWireNodeMetadata();
                 this._scheduleWpCheck();
                 this._scheduleRebuild();
@@ -134,6 +142,7 @@ export default class AudioDeviceSwitcher extends Extension {
                 if (dev)
                     this._outputDevices.set(dev.get_id(), dev);
                 this._refreshAlsaHdmiMetadata();
+                this._refreshMonitorTopology();
                 this._refreshPipeWireNodeMetadata();
                 this._scheduleWpCheck();
                 this._scheduleRebuild();
@@ -150,6 +159,7 @@ export default class AudioDeviceSwitcher extends Extension {
                 }
                 this._outputDevices.delete(id);
                 this._refreshAlsaHdmiMetadata();
+                this._refreshMonitorTopology();
                 this._refreshPipeWireNodeMetadata();
                 this._scheduleRebuild();
             }),
@@ -219,11 +229,12 @@ export default class AudioDeviceSwitcher extends Extension {
                     GLib.source_remove(this._unlockTimeout);
                     this._unlockTimeout = null;
                 }
-                // On some logins PipeWire and ALSA ELD data settle a little
-                // later than the initial enable() pass. Refresh once more so
-                // monitor labels can pick up their real names instead of only
-                // generic HDMI / DisplayPort descriptions.
+                // On some logins PipeWire, ALSA ELD, and monitor topology
+                // data settle a little later than the initial enable() pass.
+                // Refresh once more so monitor labels can pick up their real
+                // names instead of only generic HDMI / DisplayPort descriptions.
                 this._refreshAlsaHdmiMetadata();
+                this._refreshMonitorTopology();
                 this._refreshPipeWireNodeMetadata();
                 this._applyOnStartup();
                 this._buildMenu();
@@ -519,10 +530,22 @@ export default class AudioDeviceSwitcher extends Extension {
             return null;
 
         const apiAlsaPath = this._pipeWireMetadataForDevice(dev, direction)?.apiAlsaPath ?? '';
-        if (!apiAlsaPath)
-            return null;
+        if (apiAlsaPath) {
+            const metadata = this._alsaHdmiMetadata.get(apiAlsaPath) ?? null;
+            if (metadata)
+                return metadata;
+        }
 
-        return this._alsaHdmiMetadata.get(apiAlsaPath) ?? null;
+        // Fallback: derive the ALSA path from the sink stream name when
+        // PipeWire metadata is unavailable (e.g. pw-dump raced WirePlumber
+        // startup on cold boot), so ELD monitor names still resolve:
+        // alsa_output.pci-....HiFi__hw_Generic_3__sink -> hw:Generic,3
+        const streamName = this._streamForDevice(dev)?.get_name?.() ?? '';
+        const match = streamName.match(/hw_(.+)_(\d+)__sink$/);
+        if (match)
+            return this._alsaHdmiMetadata.get(`hw:${match[1]},${match[2]}`) ?? null;
+
+        return null;
     }
 
     _isGenericInputLabel(label) {
@@ -534,7 +557,9 @@ export default class AudioDeviceSwitcher extends Extension {
         const normalized = this._normalizeIdentityLabel(label);
         return normalized === 'analog output' ||
             normalized === 'digital output (s/pdif)' ||
-            normalized === 'digital output';
+            normalized === 'digital output' ||
+            /^hdmi(\s*\/\s*displayport)?(\s+\d+)? output$/.test(normalized) ||
+            /^displayport(\s+\d+)? output$/.test(normalized);
     }
 
     _looksLikeTechnicalDeviceName(label) {
