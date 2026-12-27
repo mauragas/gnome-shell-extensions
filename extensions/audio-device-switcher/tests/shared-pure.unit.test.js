@@ -43,6 +43,22 @@ test('parseColonFile ignores malformed lines and trims values', () => {
     ]));
 });
 
+test('parseColonFile parses tab-separated ALSA ELD files', () => {
+    // Real /proc/asound/card*/eld#* format: key, tabs, value — no colon.
+    const parsed = parseColonFile(
+        'monitor_present\t\t1\n' +
+        'eld_valid\t\t1\n' +
+        'monitor_name\t\tDELL U3219Q\n' +
+        'eld_version\t\t[0x2] CEA-861D or below\n');
+
+    assert.deepEqual(parsed, new Map([
+        ['monitor_present', '1'],
+        ['eld_valid', '1'],
+        ['monitor_name', 'DELL U3219Q'],
+        ['eld_version', '[0x2] CEA-861D or below'],
+    ]));
+});
+
 test('WirePlumber config helpers sanitize filenames and escape SPA-JSON values', () => {
     assert.equal(sanitizeDeviceKey('name:Example Monitor/DP-8'), 'name-Example-Monitor-DP-8');
     assert.equal(
