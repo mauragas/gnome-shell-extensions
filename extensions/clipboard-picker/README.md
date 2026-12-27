@@ -1,0 +1,155 @@
+# Clipboard Picker
+
+GNOME Shell extension that saves your copied text, lets you pin favorites,
+and opens a searchable picker popup with a custom shortcut so you can pick
+from your favorites or your clipboard history instead of re-copying things.
+
+## Features
+
+- **Clipboard history** — copied text is recorded automatically and kept
+  across logins/reboots (up to a configurable limit, default 100 entries).
+- **Favorites** — pin any history item (or type one yourself) with an
+  optional label; favorites always persist and are spared when history
+  entries are evicted.
+- **Picker popup** — press `<Super>v` (customizable) or click the panel
+  icon to open a modal picker with live search over both lists:
+  `↑`/`↓` navigate, `Enter` copies the selection to the clipboard and
+  closes, `Tab` switches Favorites/History, `Ctrl+P` pins/unpins, `Del`
+  deletes (with an inline confirm for favorites), `Esc` closes.
+- **Panel icon** — top-bar clipboard icon (left-click opens the picker,
+  right-click opens a quick menu with recent favorites/history, Clear
+  History, and Preferences). The icon dims while history recording is off.
+- **Optional history** — turning "Record Clipboard History" off in
+  Preferences stops recording **and deletes the stored history
+  immediately**; favorites are kept and the History tab disappears from
+  the picker. Turning it back on starts with a fresh, empty history.
+- **Privacy guards** — nothing is recorded while the screen is locked,
+  empty text and items over 100 KB are skipped, identical text is
+  deduplicated (moved to the top of history instead), and picking an
+  item does not create a duplicate entry.
+
+## How it works
+
+The extension watches the GNOME clipboard (`St.Clipboard` owner changes,
+with fallbacks) and records plain-text copies. Selecting an item in the
+picker copies it back to the system clipboard — you then paste as usual
+with `Ctrl+V`; no synthetic paste is attempted, since that is unreliable
+under Wayland.
+
+History and favorites live in a single JSON file at
+`~/.local/share/clipboard-picker/clipboard.json` (directory `0700`, file
+`0600`, written atomically). GNOME Shell and Preferences both
+reload-modify-write that file, so edits made in Preferences take effect
+in the picker immediately.
+
+> **Privacy note:** the store file is plain text. Anyone able to read
+> your home directory as your user can read your copied text. If you
+> copy secrets (passwords, tokens), disable history in Preferences
+> (which also wipes existing history) or clear it from the panel menu.
+> Copies made while the screen is locked are never recorded, but beyond
+> that there is no reliable "sensitive clipboard" flag available to
+> Shell extensions on GNOME 46–48, so secret copies **may** be recorded
+> while history is on.
+
+Only plain text is supported in v1 (including multiline text and code).
+Images, files, and rich text are not captured, and the X11 primary
+selection is ignored.
+
+## Files
+
+| File                    | Description                                              |
+| ----------------------- | -------------------------------------------------------- |
+| `extension.js`          | Clipboard watcher, panel icon, keybinding, store wiring  |
+| `ui/picker.js`          | Modal picker popup (search, tabs, keyboard handling)     |
+| `storage.js`            | JSON store file IO shared by Shell and Preferences       |
+| `lib/clipboard-store.js`| Pure store logic (dedupe, cap, pin, search, guards)      |
+| `prefs.js`              | GTK4/Adwaita preferences window + favorites editor       |
+| `stylesheet.css`        | Picker popup styling                                     |
+| `metadata.json`         | Extension identity and metadata                          |
+| `install.sh`            | Symlink installer + schema compiler                      |
+| `verify-gnome-smoke.sh` | Current-session GNOME smoke verifier                     |
+| `schemas/*.gschema.xml` | GSettings schema                                         |
+
+## Install
+
+```bash
+cd extensions/clipboard-picker
+chmod +x install.sh
+./install.sh
+```
+
+Then restart GNOME Shell:
+
+- **Wayland:** log out and log back in
+- **X11:** Alt+F2 → `r` → Enter
+
+Enable the extension:
+
+```bash
+gnome-extensions enable clipboard-picker
+```
+
+## Usage
+
+1. Copy any text (`Ctrl+C`) — it is recorded in history.
+2. Press `<Super>v` (or click the panel icon) to open the picker.
+3. Type to filter, use `↑`/`↓`, and press `Enter` to copy an item back
+   to the clipboard, then paste with `Ctrl+V`.
+4. Press `Ctrl+P` on an item (or its star button) to pin it as a
+   favorite; favorites can have labels and are edited in Preferences.
+5. Press `Tab` to switch between the Favorites and History tabs.
+
+The right-click panel menu offers quick copies of your top favorites and
+recent history, Clear History, and Preferences.
+
+## Preferences
+
+Open preferences via the panel menu or:
+
+```bash
+gnome-extensions prefs clipboard-picker
+```
+
+| Setting                | Default     | Description                                                                 |
+| ---------------------- | ----------- | --------------------------------------------------------------------------- |
+| Record Clipboard History | On        | Record copied text. Turning off stops recording and wipes stored history. |
+| Show Panel Icon        | On          | Show the clipboard icon in the top bar.                                     |
+| History Limit          | 100         | 10–500 entries; oldest non-favorite entries are evicted first.              |
+| Open Picker Shortcut   | `<Super>v`  | Shown in Preferences with a reset button; rebind with `gsettings` (below).  |
+| Favorites editor       | —           | Add/edit/label/reorder/delete favorites.                                    |
+| Clear History / Clear Favorites | —   | Delete stored history (favorites kept) or favorites (history kept).         |
+
+Rebind the shortcut (check GNOME Settings → Keyboard → Keyboard
+Shortcuts first for conflicts with `<Super>v`):
+
+```bash
+gsettings set org.gnome.shell.extensions.clipboard-picker open-picker "['<Super>v']"
+```
+
+## Testing
+
+Run the pure-logic unit tests (store dedupe/cap/pin/search/guards):
+
+```bash
+cd extensions/clipboard-picker
+npm test
+```
+
+To smoke-check the extension against the current GNOME session, run:
+
+```bash
+cd extensions/clipboard-picker
+./verify-gnome-smoke.sh
+```
+
+This verifier checks that the extension is installed, enabled, and
+`ACTIVE` with no errors, that the schema contains the expected keys, and
+performs a reversible round-trip of `show-panel-icon`. It deliberately
+does **not** toggle `enable-history`, because turning history off wipes
+your stored history by design. Clipboard capture, pinning, search, and
+the history wipe still need manual verification in a live session.
+
+## Requirements
+
+- GNOME Shell 46, 47, or 48
+- Wayland or X11 (text clipboard only)

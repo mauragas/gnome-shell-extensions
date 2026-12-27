@@ -1,0 +1,8 @@
+{
+    "uuid": "clipboard-picker",
+    "name": "Clipboard Picker",
+    "description": "Save copied text, pin favorites, and pick from history or favorites with a custom shortcut popup.",
+    "shell-version": ["46", "47", "48"],
+    "settings-schema": "org.gnome.shell.extensions.clipboard-picker",
+    "url": "https://github.com/mauragas/gnome-shell-extensions/tree/main/extensions/clipboard-picker"
+}

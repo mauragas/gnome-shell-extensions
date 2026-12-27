@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.clipboard-picker"
+          path="/org/gnome/shell/extensions/clipboard-picker/">
+
+    <key name="enable-history" type="b">
+      <default>true</default>
+      <summary>Record clipboard history</summary>
+      <description>Record copied text in history and show the History tab in the picker. Turning this off stops recording and deletes the stored history immediately; favorites are kept. Turning it back on starts with a fresh, empty history.</description>
+    </key>
+
+    <key name="show-panel-icon" type="b">
+      <default>true</default>
+      <summary>Show panel icon</summary>
+      <description>Show the clipboard icon in the top bar. Clicking it opens the picker popup.</description>
+    </key>
+
+    <key name="history-limit" type="i">
+      <default>100</default>
+      <summary>Maximum history entries</summary>
+      <description>Maximum number of history entries kept. Oldest entries are evicted first, except entries whose text is also a favorite.</description>
+    </key>
+
+    <key name="open-picker" type="as">
+      <default>['&lt;Super&gt;v']</default>
+      <summary>Open the clipboard picker</summary>
+      <description>Keyboard shortcut that opens the clipboard picker popup.</description>
+    </key>
+
+  </schema>
+</schemalist>
