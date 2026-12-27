@@ -32,6 +32,11 @@ DEVICE_NOT_FOUND_ERROR = "Razer Laptop Cooling Pad not found."
 HIDRAW_NAME_PATTERN = re.compile(r"^hidraw\d+$")
 TRANSACTION_ID = 0x3F
 FAN_TRANSACTION_ID = 0x02
+FAN_CURVE_ID = 0x05
+FAN_GET_SUB_VERSION = 0x01
+FAN_GET_COMMAND_ID = 0x81
+ACTUAL_FAN_READ_ATTEMPTS = 8
+ACTUAL_FAN_READ_RETRY_SECONDS = 0.2
 FAN_REPORT_CODE_INDEX = 8
 FAN_SUB_VERSION_INDEX = 9
 FAN_CURVE_ID_INDEX = 10
@@ -525,6 +530,94 @@ def read_direct_fan_status(info: dict[str, object] | None = None) -> dict[str, o
         device.close()
 
 
+def build_get_fan_value_packet() -> bytearray:
+    return build_report(
+        0x0D,
+        FAN_GET_COMMAND_ID,
+        [FAN_GET_SUB_VERSION, FAN_CURVE_ID],
+    )
+
+
+def parse_actual_fan_value_report(report: bytearray) -> dict[str, object]:
+    if len(report) <= 12:
+        raise RazerProtocolError("Cooling-pad fan value report was shorter than expected.")
+
+    raw_rpm_value = int(report[11]) | (int(report[12]) << 8)
+    rpm = raw_rpm_value * RPM_STEP
+    return {
+        "reportLength": len(report),
+        "reportCode": int(report[8]),
+        "subVersion": int(report[9]),
+        "curveId": int(report[10]),
+        "rawRpmValue": raw_rpm_value,
+        "rpm": rpm,
+        "percent": rpm_to_percent(rpm),
+    }
+
+
+def _read_actual_fan_status_once(device_info: dict[str, object]) -> dict[str, object]:
+    if not device_info.get("present"):
+        return {
+            "fanStatusKnown": False,
+            "fanReadError": DEVICE_NOT_FOUND_ERROR,
+        }
+
+    try:
+        hidraw_name = get_control_hidraw_name(device_info)
+        fd = open_device(hidraw_name)
+    except (PermissionError, ValueError) as exc:
+        return {
+            "fanStatusKnown": False,
+            "fanReadError": str(exc),
+        }
+
+    try:
+        try:
+            response = send_razer_report(fd, build_get_fan_value_packet())
+        except RazerProtocolError:
+            ensure_driver_mode(fd)
+            response = send_razer_report(fd, build_get_fan_value_packet())
+        return {
+            **parse_actual_fan_value_report(response),
+            "fanStatusKnown": True,
+        }
+    except (OSError, RazerProtocolError, ValueError) as exc:
+        return {
+            "fanStatusKnown": False,
+            "fanReadError": str(exc),
+        }
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def read_actual_fan_status(info: dict[str, object] | None = None) -> dict[str, object]:
+    """Read the fan value the device reports for its curve.
+
+    Unlike the hidapi feature-report readback (which echoes the last curve
+    written), this control GET returns 0 when the pad's fan button is off,
+    even though a curve is stored. Each fan-curve write briefly resets the
+    fan HID interface (the hidraw node is recreated), so opens/reads that
+    land in that window fail transiently and are retried a few times.
+    """
+    device_info = info if info is not None else find_cooling_pad_device()
+    if not device_info.get("present"):
+        return {
+            "fanStatusKnown": False,
+            "fanReadError": DEVICE_NOT_FOUND_ERROR,
+        }
+
+    status = _read_actual_fan_status_once(device_info)
+    for _attempt in range(ACTUAL_FAN_READ_ATTEMPTS - 1):
+        if status.get("fanStatusKnown") is True:
+            return status
+        time.sleep(ACTUAL_FAN_READ_RETRY_SECONDS)
+        status = _read_actual_fan_status_once(device_info)
+    return status
+
+
 def read_settled_direct_fan_status(
     info: dict[str, object] | None = None,
     expected_report_code: int | None = None,
@@ -920,7 +1013,7 @@ def run_pad_watch_tick(
     info: dict[str, object],
     *,
     now: float | None = None,
-    fan_status_reader: Callable[[dict[str, object]], dict[str, object]] = read_direct_fan_status,
+    fan_status_reader: Callable[[dict[str, object]], dict[str, object]] = read_actual_fan_status,
     readings_reader: Callable[[], list[ThermalReading]] = read_temperatures,
     notifier: Notifier = send_notification,
 ) -> PadWatchState:
@@ -940,7 +1033,7 @@ def run_pad_watch_tick(
 
 def read_thermal_status(info: dict[str, object] | None = None) -> dict[str, object]:
     device_info = info if info is not None else find_cooling_pad_device()
-    fan_status = read_direct_fan_status(device_info)
+    fan_status = read_actual_fan_status(device_info)
     readings = read_temperatures()
     return {
         "ok": True,
@@ -1491,7 +1584,7 @@ def build_curve_packet(rpm: int) -> bytearray:
     raw = int(round(clamp_rpm(rpm) / RPM_STEP))
     report[8] = 0x01
     report[9] = 0x01
-    report[10] = 0x05
+    report[10] = FAN_CURVE_ID
     report[11] = raw & 0xFF
     report[12] = (raw >> 8) & 0xFF
     report[89] = report[11] ^ 0x0B

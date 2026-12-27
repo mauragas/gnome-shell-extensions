@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import inspect
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -427,6 +429,121 @@ class RunPadWatchTickTests(unittest.TestCase):
         )
         self.assertEqual(fan_calls, [present])
         self.assertEqual(state.off_since, 0.0)
+
+
+def _fan_value_response(raw: int) -> bytearray:
+    response = bytearray(cooling_pad_hid.REPORT_LEN)
+    response[1] = cooling_pad_hid.RESPONSE_STATUS_SUCCESS
+    response[2] = 0x3F
+    response[6] = 2
+    response[7] = 0x0D
+    response[8] = cooling_pad_hid.FAN_GET_COMMAND_ID
+    response[9] = cooling_pad_hid.FAN_GET_SUB_VERSION
+    response[10] = cooling_pad_hid.FAN_CURVE_ID
+    response[11] = raw & 0xFF
+    response[12] = (raw >> 8) & 0xFF
+    return response
+
+
+class ActualFanStatusTests(unittest.TestCase):
+    def _info(self) -> dict[str, object]:
+        return {"present": True, "hidrawName": "hidraw7", "hidrawPath": "/dev/hidraw7"}
+
+    def test_parse_actual_fan_value_report(self) -> None:
+        parsed = cooling_pad_hid.parse_actual_fan_value_report(_fan_value_response(20))
+        self.assertEqual(parsed["rawRpmValue"], 20)
+        self.assertEqual(parsed["rpm"], 1000)
+        self.assertEqual(parsed["reportCode"], cooling_pad_hid.FAN_GET_COMMAND_ID)
+
+    def test_read_actual_fan_status_on_and_off(self) -> None:
+        for raw, expected_rpm in ((20, 1000), (0, 0)):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                fd = os.open(Path(temp_dir) / "fake-hidraw", os.O_RDWR | os.O_CREAT)
+                with mock.patch.object(cooling_pad_hid, "open_device", return_value=fd), \
+                     mock.patch.object(
+                         cooling_pad_hid, "send_razer_report", return_value=_fan_value_response(raw)
+                     ) as send_report:
+                    status = cooling_pad_hid.read_actual_fan_status(self._info())
+
+            self.assertTrue(status["fanStatusKnown"])
+            self.assertEqual(status["rpm"], expected_rpm)
+            self.assertEqual(send_report.call_count, 1)
+            sent = send_report.call_args[0][1]
+            self.assertEqual(sent[7], 0x0D)
+            self.assertEqual(sent[8], cooling_pad_hid.FAN_GET_COMMAND_ID)
+
+    def test_read_actual_fan_status_absent_and_unreadable(self) -> None:
+        with mock.patch.object(cooling_pad_hid, "open_device") as open_device:
+            status = cooling_pad_hid.read_actual_fan_status({"present": False})
+        open_device.assert_not_called()
+        self.assertFalse(status["fanStatusKnown"])
+
+        with mock.patch.object(
+            cooling_pad_hid, "open_device", side_effect=PermissionError("denied")
+        ), mock.patch.object(cooling_pad_hid.time, "sleep"):
+            status = cooling_pad_hid.read_actual_fan_status(self._info())
+        self.assertFalse(status["fanStatusKnown"])
+        self.assertIn("denied", str(status["fanReadError"]))
+
+    def test_read_actual_fan_status_retries_after_driver_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fd = os.open(Path(temp_dir) / "fake-hidraw", os.O_RDWR | os.O_CREAT)
+            with mock.patch.object(cooling_pad_hid, "open_device", return_value=fd), \
+                 mock.patch.object(
+                     cooling_pad_hid,
+                     "send_razer_report",
+                     side_effect=[
+                         cooling_pad_hid.RazerProtocolError("not supported"),
+                         _fan_value_response(0),
+                     ],
+                 ), \
+                 mock.patch.object(cooling_pad_hid, "ensure_driver_mode") as ensure_driver_mode:
+                status = cooling_pad_hid.read_actual_fan_status(self._info())
+
+        ensure_driver_mode.assert_called_once_with(fd)
+        self.assertTrue(status["fanStatusKnown"])
+        self.assertEqual(status["rpm"], 0)
+
+    def test_read_actual_fan_status_persistent_failure_is_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fd = os.open(Path(temp_dir) / "fake-hidraw", os.O_RDWR | os.O_CREAT)
+            with mock.patch.object(cooling_pad_hid, "open_device", return_value=fd), \
+                 mock.patch.object(
+                     cooling_pad_hid,
+                     "send_razer_report",
+                     side_effect=cooling_pad_hid.RazerProtocolError("failed"),
+                 ), \
+                 mock.patch.object(cooling_pad_hid, "ensure_driver_mode"), \
+                 mock.patch.object(cooling_pad_hid.time, "sleep"):
+                status = cooling_pad_hid.read_actual_fan_status(self._info())
+
+        self.assertFalse(status["fanStatusKnown"])
+        self.assertIn("failed", str(status["fanReadError"]))
+
+    def test_read_actual_fan_status_retries_transient_open_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fd = os.open(Path(temp_dir) / "fake-hidraw", os.O_RDWR | os.O_CREAT)
+            with mock.patch.object(
+                cooling_pad_hid,
+                "open_device",
+                side_effect=[PermissionError("node recreating"), fd],
+            ) as open_device, \
+                 mock.patch.object(
+                     cooling_pad_hid, "send_razer_report", return_value=_fan_value_response(0)
+                 ), \
+                 mock.patch.object(cooling_pad_hid.time, "sleep") as sleep:
+                status = cooling_pad_hid.read_actual_fan_status(self._info())
+
+        self.assertEqual(open_device.call_count, 2)
+        sleep.assert_called_once_with(cooling_pad_hid.ACTUAL_FAN_READ_RETRY_SECONDS)
+        self.assertTrue(status["fanStatusKnown"])
+        self.assertEqual(status["rpm"], 0)
+
+    def test_watch_tick_defaults_to_actual_fan_reader(self) -> None:
+        default = inspect.signature(cooling_pad_hid.run_pad_watch_tick).parameters[
+            "fan_status_reader"
+        ].default
+        self.assertIs(default, cooling_pad_hid.read_actual_fan_status)
 
 
 class ThermalStatusTests(unittest.TestCase):
