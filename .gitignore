@@ -2,6 +2,9 @@
 **/schemas/gschemas.compiled
 **/*.zip
 
+# Python bytecode (e.g. the Razer cooling pad helper)
+__pycache__/
+
 # Logs and temp files
 *.log
 *.tmp
