@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ HELPER_PATH = SCRIPT_DIR / "cooling-pad-hid.py"
 MODULE_SPEC = importlib.util.spec_from_file_location("cooling_pad_hid", HELPER_PATH)
 assert MODULE_SPEC is not None and MODULE_SPEC.loader is not None
 cooling_pad_hid = importlib.util.module_from_spec(MODULE_SPEC)
+sys.modules[MODULE_SPEC.name] = cooling_pad_hid
 MODULE_SPEC.loader.exec_module(cooling_pad_hid)
 
 
@@ -78,6 +80,7 @@ class CoolingPadHidTests(unittest.TestCase):
              ]), \
              mock.patch.object(cooling_pad_hid, "write_static_color", return_value={"ok": True}) as write_static_color, \
              mock.patch.object(cooling_pad_hid, "send_fan_report_once", side_effect=[OSError("disconnected"), 91]), \
+             mock.patch.object(cooling_pad_hid, "run_pad_watch_tick"), \
              mock.patch.object(cooling_pad_hid, "release_keepalive_control"):
             time_module.sleep.return_value = None
 

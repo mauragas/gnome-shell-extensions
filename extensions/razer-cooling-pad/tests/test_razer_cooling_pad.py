@@ -190,6 +190,17 @@ class RazerCoolingPadTests(unittest.TestCase):
         invoke_helper.assert_called_once_with(self.helper_path, "probe")
         self.assertEqual(payload["command"], "probe")
 
+    def test_dispatch_command_supports_thermal_status(self) -> None:
+        with mock.patch.object(
+            razer_cooling_pad,
+            "invoke_helper",
+            return_value={"ok": True, "command": "thermal-status"},
+        ) as invoke_helper:
+            payload = razer_cooling_pad.dispatch_command("thermal-status", self.helper_path)
+
+        invoke_helper.assert_called_once_with(self.helper_path, "thermal-status")
+        self.assertEqual(payload["command"], "thermal-status")
+
     def test_main_reports_missing_helper(self) -> None:
         stdout = io.StringIO()
         with mock.patch.object(

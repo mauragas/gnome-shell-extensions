@@ -26,13 +26,33 @@ The included installer copies the wrapper plus the helper into `~/.local/lib/raz
 ## Hardware note
 
 - The script treats USB detection as the cooling pad being "on" enough to manage.
-- If `probe` shows `"present": true` but the fan or RGB still do not react, check the cooling pad's external power supply and hardware power button first.
+- If `probe` shows `"present": true` but the fan or RGB still do not react, check the cooling pad's external power supply and hardware power button first. With `python3-hid` installed the daemon also detects this powered-off-but-plugged-in case (known fan readback at 0 RPM) for the alerts below; without it, only the USB-unplugged case is detectable.
+
+## Off / overheating alerts
+
+The profile daemon also watches whether the pad is actually cooling:
+
+- **Off** means USB absent, or USB present with a known fan readback of 0 RPM while the daemon is commanding the fan. USB present with unknown fan readback (e.g. no `python3-hid`) is not treated as off.
+- After boot/login, and again on every later on→off transition, there is a **20s grace period**. If the pad is on by then, no notification is sent. If it is still off, exactly **one** notification is sent, including a snapshot of current temperatures when sensors are readable.
+- While the pad stays off, temperatures are polled every 5s. When any component reaches its threshold, a critical notification listing the offending temperatures is sent and repeated at most every **60s**, replacing the previous notification instead of stacking new ones.
+- Turning the pad back on stops the alerts silently (no confirmation notification) and resets the episode, so the next off period gets a fresh grace period and initial notification.
+
+| Component | Threshold |
+| --- | --- |
+| CPU | 80°C |
+| GPU | 80°C |
+| SSD (NVMe Composite) | 70°C |
+
+Temperatures are read unprivileged from `hwmon` sysfs by driver name — CPU: `k10temp`, `coretemp`, `zenpower`; GPU: `amdgpu`, `nouveau`; SSD: `nvme` — with an `nvidia-smi` fallback when no GPU hwmon sensor exists. Notifications are sent with `notify-send` and need an active desktop session; if they cannot be shown, the daemon logs to the journal and keeps running. If no sensors are readable, the initial "pad is off" notification still fires, but no overheating repeats can trigger.
+
+All tunables (`OFF_GRACE_SECONDS`, `WATCH_POLL_SECONDS`, `OVERHEAT_REPEAT_SECONDS`, `CPU_TEMP_THRESHOLD_C`, `GPU_TEMP_THRESHOLD_C`, `SSD_TEMP_THRESHOLD_C`) are constants at the top of `cooling-pad-hid.py`.
 
 ## Requirements
 
 - `python3`
 - optional: `python3-hid` for direct fan control
 - optional: `udev` rules for non-root direct lighting and fan access
+- optional: `notify-send` (`libnotify-bin`) for off/overheating desktop notifications
 
 ## Install
 
@@ -76,6 +96,18 @@ Expected result:
 - `apply` returns JSON with either `"ok": true` or `"deferred": true`
 - `fan-status` shows `"keepaliveActive": true` after the profile has been applied
 - if the pad is powered on later or replugged, the keepalive process reapplies the red profile automatically
+
+Check the temperatures and off/on state the alert watcher uses (sends no notifications):
+
+```bash
+python3 ~/.local/lib/razer-cooling-pad/cooling-pad-hid.py thermal-status
+```
+
+Expected result:
+
+- JSON with `"padOff": false` while the pad is cooling, `"padOff": true` when it is off
+- a `readings` list with CPU, GPU, and each NVMe SSD temperature in °C
+- the active `thresholds` (CPU/GPU 80°C, SSD 70°C)
 
 Inspect the installed services:
 

@@ -109,5 +109,6 @@ fi
 echo ""
 echo "Quick verification:"
 echo "  python3 $DEST_DIR/razer_cooling_pad.py probe"
+echo "  python3 $DEST_DIR/cooling-pad-hid.py thermal-status"
 echo "  systemctl --user status $START_SERVICE_NAME"
 echo "  journalctl --user -u $START_SERVICE_NAME -n 50 --no-pager"

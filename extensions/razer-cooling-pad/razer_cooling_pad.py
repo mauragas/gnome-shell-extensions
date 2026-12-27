@@ -239,6 +239,9 @@ def dispatch_command(command: str, helper_path: Path) -> JsonDict:
     if command == "probe":
         return invoke_helper(helper_path, "probe")
 
+    if command == "thermal-status":
+        return invoke_helper(helper_path, "thermal-status")
+
     raise ValueError(f"Unknown command: {command}")
 
 

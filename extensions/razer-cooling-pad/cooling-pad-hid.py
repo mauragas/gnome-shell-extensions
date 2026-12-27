@@ -4,12 +4,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
 import fcntl
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable, Sequence
 
 try:
     import hid  # type: ignore[import-not-found]
@@ -53,6 +56,20 @@ FAN_KEEPALIVE_INTERVAL_MS = 750
 FAN_KEEPALIVE_VERIFY_TIMEOUT_MS = 2500
 FAN_KEEPALIVE_PID_BASENAME = f"razer-cooling-pad-fan-{os.getuid()}.pid"
 FAN_KEEPALIVE_STATE_BASENAME = f"razer-cooling-pad-fan-{os.getuid()}.json"
+OFF_GRACE_SECONDS = 20
+WATCH_POLL_SECONDS = 5
+OVERHEAT_REPEAT_SECONDS = 60
+CPU_TEMP_THRESHOLD_C = 80
+GPU_TEMP_THRESHOLD_C = 80
+SSD_TEMP_THRESHOLD_C = 70
+CPU_HWMON_DRIVERS = {"k10temp", "coretemp", "zenpower"}
+GPU_HWMON_DRIVERS = {"amdgpu", "nouveau"}
+SSD_HWMON_DRIVERS = {"nvme"}
+HWMON_TEMP_INPUT_PATTERN = re.compile(r"^temp(\d+)_input$")
+NVME_DEVICE_PATTERN = re.compile(r"(nvme\d+)")
+NOTIFY_APP_NAME = "Razer Cooling Pad"
+INITIAL_NOTIFICATION_EXPIRE_MS = 30_000
+OVERHEAT_NOTIFICATION_EXPIRE_MS = 120_000
 
 
 class RazerProtocolError(RuntimeError):
@@ -573,6 +590,381 @@ def probe_device() -> dict[str, object]:
     }
 
 
+CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+Notifier = Callable[[str, str, str, int, int | None], int | None]
+
+
+def _run_command(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=5)
+
+
+@dataclass(frozen=True)
+class ThermalReading:
+    kind: str
+    label: str
+    celsius: float
+
+
+@dataclass
+class PadWatchState:
+    off_since: float | None = None
+    initial_notified: bool = False
+    last_overheat_at: float | None = None
+    notification_id: int | None = None
+    last_check_at: float | None = None
+    no_sensors_logged: bool = False
+
+    def reset(self) -> None:
+        self.off_since = None
+        self.initial_notified = False
+        self.last_overheat_at = None
+        self.notification_id = None
+        self.no_sensors_logged = False
+
+
+def _watch_log(message: str) -> None:
+    print(f"razer-cooling-pad-watch: {message}", file=sys.stderr)
+
+
+def _read_hwmon_temps(entry: Path) -> list[tuple[int, str, float]]:
+    temps: list[tuple[int, str, float]] = []
+    for input_path in sorted(entry.glob("temp*_input")):
+        match = HWMON_TEMP_INPUT_PATTERN.match(input_path.name)
+        if match is None:
+            continue
+        raw = read_text(input_path)
+        if raw is None:
+            continue
+        try:
+            millidegree = int(raw)
+        except ValueError:
+            continue
+        index = int(match.group(1))
+        label = read_text(entry / f"temp{index}_label") or ""
+        temps.append((index, label, millidegree / 1000.0))
+    return temps
+
+
+def _nvme_friendly_label(entry: Path, fallback_index: int) -> str:
+    candidates = [str(entry), str(entry / "device")]
+    try:
+        candidates.append(str((entry / "device").resolve()))
+    except OSError:
+        pass
+    for candidate in candidates:
+        match = NVME_DEVICE_PATTERN.search(candidate)
+        if match is not None:
+            return match.group(1)
+    return f"nvme{fallback_index}"
+
+
+def read_hwmon_temperatures(
+    root: Path = Path("/sys/class/hwmon"),
+) -> list[ThermalReading]:
+    if not root.is_dir():
+        return []
+
+    readings: list[ThermalReading] = []
+    ssd_index = 0
+    for entry in sorted(root.glob("hwmon*")):
+        if not entry.is_dir():
+            continue
+        driver = read_text(entry / "name")
+        if driver is None:
+            continue
+
+        if driver in SSD_HWMON_DRIVERS:
+            kind = "ssd"
+        elif driver in CPU_HWMON_DRIVERS:
+            kind = "cpu"
+        elif driver in GPU_HWMON_DRIVERS:
+            kind = "gpu"
+        else:
+            continue
+
+        temps = _read_hwmon_temps(entry)
+        if not temps:
+            continue
+
+        if kind == "ssd":
+            composite = next((temp for temp in temps if temp[0] == 1), None)
+            if composite is None:
+                continue
+            readings.append(
+                ThermalReading(kind, _nvme_friendly_label(entry, ssd_index), composite[2])
+            )
+            ssd_index += 1
+            continue
+
+        if kind == "cpu":
+            chosen = next(
+                (temp for temp in temps if temp[1] == "Tctl" or "Package" in temp[1]),
+                None,
+            )
+        else:
+            chosen = next((temp for temp in temps if temp[1] == "edge"), None)
+        if chosen is None:
+            chosen = max(temps, key=lambda temp: temp[2])
+        readings.append(ThermalReading(kind, chosen[1] or kind.upper(), chosen[2]))
+
+    kind_order = {"cpu": 0, "gpu": 1, "ssd": 2}
+    return sorted(readings, key=lambda reading: (kind_order[reading.kind], reading.label))
+
+
+def read_nvidia_gpu_temperature(
+    runner: CommandRunner = _run_command,
+    which: Callable[[str], str | None] = shutil.which,
+) -> ThermalReading | None:
+    executable = which("nvidia-smi")
+    if not executable:
+        return None
+
+    try:
+        completed = runner([
+            executable,
+            "--query-gpu=temperature.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    if completed.returncode != 0:
+        return None
+
+    try:
+        return ThermalReading("gpu", "nvidia-smi", float(completed.stdout.strip().splitlines()[0]))
+    except (IndexError, ValueError):
+        return None
+
+
+def read_temperatures(
+    hwmon_root: Path = Path("/sys/class/hwmon"),
+    runner: CommandRunner = _run_command,
+    which: Callable[[str], str | None] = shutil.which,
+) -> list[ThermalReading]:
+    readings = read_hwmon_temperatures(hwmon_root)
+    if not any(reading.kind == "gpu" for reading in readings):
+        nvidia_reading = read_nvidia_gpu_temperature(runner=runner, which=which)
+        if nvidia_reading is not None:
+            readings.append(nvidia_reading)
+    return readings
+
+
+def send_notification(
+    title: str,
+    body: str,
+    urgency: str = "normal",
+    expire_time_ms: int = INITIAL_NOTIFICATION_EXPIRE_MS,
+    replace_id: int | None = None,
+    runner: CommandRunner | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+) -> int | None:
+    executable = which("notify-send")
+    if not executable:
+        _watch_log("notify-send not found; desktop notification skipped.")
+        return None
+
+    argv = [
+        executable,
+        f"--app-name={NOTIFY_APP_NAME}",
+        f"--urgency={urgency}",
+        f"--expire-time={expire_time_ms}",
+    ]
+    if replace_id is not None:
+        argv += ["-r", str(replace_id)]
+    else:
+        argv.append("-p")
+    argv += [title, body]
+
+    try:
+        completed = (runner or _run_command)(argv)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _watch_log(f"notification failed: {exc}")
+        return None
+
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        _watch_log(f"notify-send exited {completed.returncode}: {detail}")
+        return None
+
+    if replace_id is not None:
+        return replace_id
+
+    try:
+        return int(completed.stdout.strip())
+    except ValueError:
+        _watch_log("notify-send did not return a notification id.")
+        return None
+
+
+def temp_threshold_for(kind: str) -> float | None:
+    return {
+        "cpu": CPU_TEMP_THRESHOLD_C,
+        "gpu": GPU_TEMP_THRESHOLD_C,
+        "ssd": SSD_TEMP_THRESHOLD_C,
+    }.get(kind)
+
+
+def reading_exceeds_threshold(reading: ThermalReading) -> bool:
+    threshold = temp_threshold_for(reading.kind)
+    return threshold is not None and reading.celsius >= threshold
+
+
+def _reading_display_name(reading: ThermalReading) -> str:
+    if reading.kind == "cpu":
+        return "CPU"
+    if reading.kind == "gpu":
+        return "GPU"
+    return reading.label
+
+
+def format_temperature_snapshot(readings: Sequence[ThermalReading]) -> str:
+    return " · ".join(
+        f"{_reading_display_name(reading)} {round(reading.celsius)}°C"
+        for reading in readings
+    )
+
+
+def format_overheating_readings(readings: Sequence[ThermalReading]) -> str:
+    return ", ".join(
+        f"{_reading_display_name(reading)} {round(reading.celsius)}°C"
+        for reading in readings
+    )
+
+
+def is_pad_off(info: dict[str, object], fan_status: dict[str, object]) -> bool:
+    if info.get("present") is not True:
+        return True
+
+    rpm = fan_status.get("rpm")
+    return (
+        fan_status.get("fanStatusKnown") is True
+        and isinstance(rpm, (int, float))
+        and not isinstance(rpm, bool)
+        and rpm == 0
+    )
+
+
+def evaluate_pad_watch(
+    state: PadWatchState,
+    *,
+    now: float,
+    off: bool,
+    readings: Sequence[ThermalReading],
+    notifier: Notifier = send_notification,
+) -> PadWatchState:
+    if not off:
+        state.reset()
+        return state
+
+    if state.off_since is None:
+        state.off_since = now
+        return state
+
+    if not state.initial_notified:
+        if now - state.off_since < OFF_GRACE_SECONDS:
+            return state
+
+        snapshot = format_temperature_snapshot(readings)
+        body = "Turn on the Razer cooling pad."
+        if snapshot:
+            body = f"{body} {snapshot}"
+        else:
+            body = f"{body} No temperature sensors are readable."
+        notification_id = notifier(
+            "Cooling pad is off",
+            body,
+            "normal",
+            INITIAL_NOTIFICATION_EXPIRE_MS,
+            state.notification_id,
+        )
+        if notification_id is not None:
+            state.initial_notified = True
+            state.notification_id = notification_id
+            if not readings and not state.no_sensors_logged:
+                _watch_log("no temperature sensors readable; overheating alerts unavailable.")
+                state.no_sensors_logged = True
+        return state
+
+    if not readings:
+        if not state.no_sensors_logged:
+            _watch_log("no temperature sensors readable; overheating alerts unavailable.")
+            state.no_sensors_logged = True
+        return state
+
+    offenders = [reading for reading in readings if reading_exceeds_threshold(reading)]
+    if not offenders:
+        return state
+
+    if (
+        state.last_overheat_at is not None
+        and now - state.last_overheat_at < OVERHEAT_REPEAT_SECONDS
+    ):
+        return state
+
+    notification_id = notifier(
+        "Cooling pad off — overheating",
+        f"{format_overheating_readings(offenders)}. Turn on the cooling pad.",
+        "critical",
+        OVERHEAT_NOTIFICATION_EXPIRE_MS,
+        state.notification_id,
+    )
+    if notification_id is not None:
+        state.notification_id = notification_id
+        state.last_overheat_at = now
+    return state
+
+
+def run_pad_watch_tick(
+    state: PadWatchState,
+    info: dict[str, object],
+    *,
+    now: float | None = None,
+    fan_status_reader: Callable[[dict[str, object]], dict[str, object]] = read_direct_fan_status,
+    readings_reader: Callable[[], list[ThermalReading]] = read_temperatures,
+    notifier: Notifier = send_notification,
+) -> PadWatchState:
+    current = time.monotonic() if now is None else now
+    if (
+        state.last_check_at is not None
+        and current - state.last_check_at < WATCH_POLL_SECONDS
+    ):
+        return state
+    state.last_check_at = current
+
+    fan_status = fan_status_reader(info) if info.get("present") is True else {}
+    off = is_pad_off(info, fan_status)
+    readings = readings_reader() if off else []
+    return evaluate_pad_watch(state, now=current, off=off, readings=readings, notifier=notifier)
+
+
+def read_thermal_status(info: dict[str, object] | None = None) -> dict[str, object]:
+    device_info = info if info is not None else find_cooling_pad_device()
+    fan_status = read_direct_fan_status(device_info)
+    readings = read_temperatures()
+    return {
+        "ok": True,
+        "present": device_info.get("present") is True,
+        "fanStatusKnown": fan_status.get("fanStatusKnown") is True,
+        "rpm": fan_status.get("rpm"),
+        "percent": fan_status.get("percent"),
+        "padOff": is_pad_off(device_info, fan_status),
+        "readings": [
+            {
+                "kind": reading.kind,
+                "label": reading.label,
+                "celsius": round(reading.celsius, 1),
+            }
+            for reading in readings
+        ],
+        "thresholds": {
+            "cpu": CPU_TEMP_THRESHOLD_C,
+            "gpu": GPU_TEMP_THRESHOLD_C,
+            "ssd": SSD_TEMP_THRESHOLD_C,
+        },
+    }
+
+
 def apply_profile(percent: float, red: int, green: int, blue: int) -> dict[str, object]:
     normalized_percent = clamp_percent(percent)
     normalized_color = (
@@ -695,14 +1087,14 @@ def refresh_keepalive_color(
 def run_keepalive_iteration(
     state: dict[str, object],
     last_device_identity: str | None,
-) -> tuple[bool, str | None]:
+) -> tuple[bool, str | None, dict[str, object]]:
     percent = clamp_percent(state.get("percent", 0))
     if percent <= 0:
-        return False, last_device_identity
+        return False, last_device_identity, {}
 
     info = find_cooling_pad_device()
     if info.get("present") is not True:
-        return True, None
+        return True, None, info
 
     color = read_keepalive_color(state)
     next_device_identity = refresh_keepalive_color(info, color, last_device_identity)
@@ -710,9 +1102,9 @@ def run_keepalive_iteration(
     try:
         send_fan_report_once(report)
     except (OSError, RuntimeError):
-        return True, None
+        return True, None, info
 
-    return True, next_device_identity
+    return True, next_device_identity, info
 
 
 def wait_for_direct_fan_status(
@@ -773,6 +1165,7 @@ def run_fan_keepalive() -> int:
     write_keepalive_pid(os.getpid())
     last_state: dict[str, object] | None = None
     last_device_identity: str | None = None
+    watch_state = PadWatchState()
 
     try:
         while _fan_keepalive_running:
@@ -781,12 +1174,14 @@ def run_fan_keepalive() -> int:
                 break
 
             last_state = state
-            should_continue, last_device_identity = run_keepalive_iteration(
+            should_continue, last_device_identity, device_info = run_keepalive_iteration(
                 state,
                 last_device_identity,
             )
             if not should_continue:
                 break
+
+            run_pad_watch_tick(watch_state, device_info)
 
             time.sleep(FAN_KEEPALIVE_INTERVAL_MS / 1000.0)
     finally:
@@ -1617,6 +2012,7 @@ def main(argv: list[str]) -> int:
     simple_commands = {
         "probe": lambda: emit(probe_device()),
         "fan-status": lambda: emit(read_fan_status()),
+        "thermal-status": lambda: emit(read_thermal_status()),
         "status": lambda: emit(read_status()),
         "fan-keepalive": lambda: run_fan_keepalive(),
         "soft-power-off": lambda: emit(soft_power_off()),
