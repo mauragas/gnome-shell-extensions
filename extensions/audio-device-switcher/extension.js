@@ -14,6 +14,7 @@ import {
     legacyNodeToken,
     looksLikeLegacyNodeName,
     makeStableKey,
+    parseStoredKey,
 } from './device-key.js';
 import {
     getAlsaHdmiMonitorMetadata,
@@ -66,6 +67,13 @@ export default class AudioDeviceSwitcher extends Extension {
                     return;
 
                 this._refreshKnownDevices();
+                // Self-heal stale caches: monitor topology is otherwise only
+                // refreshed at enable()/MonitorsChanged, so an early-boot
+                // miss would otherwise stick for the whole session. The
+                // async refreshes schedule a rebuild on completion.
+                this._refreshAlsaHdmiMetadata();
+                this._refreshMonitorTopology();
+                this._refreshPipeWireNodeMetadata();
                 this._buildMenu();
             }
         );
@@ -96,6 +104,7 @@ export default class AudioDeviceSwitcher extends Extension {
         this._restartRestoreTriggered = false;
         this._wpRestartCount = 0;
         this._manageMode = false;
+        this._preferredSinkIsBluetooth = false;
         this._logger = createTaggedLogger({
             prefix: 'ADS',
             debugEnabled: DEBUG_LOGS,
@@ -106,14 +115,14 @@ export default class AudioDeviceSwitcher extends Extension {
 
         const c = this._control;
 
-        this._refreshAlsaHdmiMetadata();
-        this._refreshMonitorTopology();
-        this._refreshPipeWireNodeMetadata();
         this._monitorsChangedId = Gio.DBus.session.signal_subscribe(
             DISPLAY_CONFIG_IFACE, DISPLAY_CONFIG_IFACE,
             'MonitorsChanged', DISPLAY_CONFIG_PATH, null,
             Gio.DBusSignalFlags.NONE, () => this._refreshMonitorTopology()
         );
+        this._refreshAlsaHdmiMetadata();
+        this._refreshMonitorTopology();
+        this._refreshPipeWireNodeMetadata();
 
         // UIDevice signals — track available devices
         this._controlSignalIds = [
@@ -125,6 +134,7 @@ export default class AudioDeviceSwitcher extends Extension {
 
                 this._refreshKnownDevices();
                 this._refreshAlsaHdmiMetadata();
+                this._refreshMonitorTopology();
                 this._refreshPipeWireNodeMetadata();
                 this._scheduleWpCheck();
                 this._scheduleRebuild();
@@ -134,6 +144,7 @@ export default class AudioDeviceSwitcher extends Extension {
                 if (dev)
                     this._outputDevices.set(dev.get_id(), dev);
                 this._refreshAlsaHdmiMetadata();
+                this._refreshMonitorTopology();
                 this._refreshPipeWireNodeMetadata();
                 this._scheduleWpCheck();
                 this._scheduleRebuild();
@@ -150,6 +161,7 @@ export default class AudioDeviceSwitcher extends Extension {
                 }
                 this._outputDevices.delete(id);
                 this._refreshAlsaHdmiMetadata();
+                this._refreshMonitorTopology();
                 this._refreshPipeWireNodeMetadata();
                 this._scheduleRebuild();
             }),
@@ -219,11 +231,12 @@ export default class AudioDeviceSwitcher extends Extension {
                     GLib.source_remove(this._unlockTimeout);
                     this._unlockTimeout = null;
                 }
-                // On some logins PipeWire and ALSA ELD data settle a little
-                // later than the initial enable() pass. Refresh once more so
-                // monitor labels can pick up their real names instead of only
-                // generic HDMI / DisplayPort descriptions.
+                // On some logins PipeWire, ALSA ELD, and monitor topology
+                // data settle a little later than the initial enable() pass.
+                // Refresh once more so monitor labels can pick up their real
+                // names instead of only generic HDMI / DisplayPort descriptions.
                 this._refreshAlsaHdmiMetadata();
+                this._refreshMonitorTopology();
                 this._refreshPipeWireNodeMetadata();
                 this._applyOnStartup();
                 this._buildMenu();
@@ -292,6 +305,7 @@ export default class AudioDeviceSwitcher extends Extension {
         this._restartRestoreTriggered = false;
         this._wpRestartCount = 0;
         this._manageMode = false;
+        this._preferredSinkIsBluetooth = false;
         this._logger = null;
         this._settings = null;
         this._control = null;
@@ -393,7 +407,17 @@ export default class AudioDeviceSwitcher extends Extension {
                     return;
 
                 this._pipeWireNodeMetadata = metadata;
-                this._syncStabilizedOutputs({reason: 'PipeWire metadata refresh'});
+                // Lazy, label-only refresh: opening the menu (or any other
+                // metadata poll) must never restart WirePlumber just
+                // because a node.nick/description changed — a WP restart
+                // drops Bluetooth A2DP/HFP and interrupts playback.
+                // allowRestart: false still writes updated WP config
+                // files, which take effect on the next natural WP start;
+                // an explicit prefs toggle still restarts immediately.
+                this._syncStabilizedOutputs({
+                    reason: 'PipeWire metadata refresh',
+                    allowRestart: false,
+                });
                 this._scheduleRebuild();
             })
             .catch(e =>
@@ -518,11 +542,39 @@ export default class AudioDeviceSwitcher extends Extension {
         if (direction !== 'output')
             return null;
 
-        const apiAlsaPath = this._pipeWireMetadataForDevice(dev, direction)?.apiAlsaPath ?? '';
-        if (!apiAlsaPath)
-            return null;
+        const pwMetadata = this._pipeWireMetadataForDevice(dev, direction);
+        const apiAlsaPath = pwMetadata?.apiAlsaPath ?? '';
+        if (apiAlsaPath) {
+            const metadata = this._alsaHdmiMetadata.get(apiAlsaPath) ?? null;
+            if (metadata)
+                return metadata;
+        }
 
-        return this._alsaHdmiMetadata.get(apiAlsaPath) ?? null;
+        // Fallback: derive the ALSA path from the sink stream name when
+        // PipeWire metadata is unavailable (e.g. pw-dump raced WirePlumber
+        // startup on cold boot), so ELD monitor names still resolve:
+        // alsa_output.pci-....HiFi__hw_Generic_3__sink -> hw:Generic,3
+        const streamName = this._streamForDevice(dev)?.get_name?.() ?? '';
+        const match = streamName.match(/hw_(.+)_(\d+)__sink$/);
+        if (match) {
+            const metadata = this._alsaHdmiMetadata.get(`hw:${match[1]},${match[2]}`) ?? null;
+            if (metadata)
+                return metadata;
+        }
+
+        // Last resort: WirePlumber's node.nick for HDMI sinks is the raw
+        // ALSA name ("HDMI 0"), which is exactly the ELD HDMI index. Use
+        // it only when it identifies a single ELD entry across all cards.
+        const nickMatch = (pwMetadata?.nodeNick?.trim() ?? '').match(/^hdmi\s+(\d+)$/i);
+        if (nickMatch) {
+            const hdmiIndex = Number.parseInt(nickMatch[1], 10);
+            const matches = [...this._alsaHdmiMetadata.values()]
+                .filter(entry => entry.hdmiIndex === hdmiIndex);
+            if (matches.length === 1)
+                return matches[0];
+        }
+
+        return null;
     }
 
     _isGenericInputLabel(label) {
@@ -534,7 +586,13 @@ export default class AudioDeviceSwitcher extends Extension {
         const normalized = this._normalizeIdentityLabel(label);
         return normalized === 'analog output' ||
             normalized === 'digital output (s/pdif)' ||
-            normalized === 'digital output';
+            normalized === 'digital output' ||
+            /^hdmi(\s*\/\s*displayport)?(\s+\d+)? output$/.test(normalized) ||
+            /^displayport(\s+\d+)? output$/.test(normalized) ||
+            // Bare ALSA/PipeWire nick, e.g. "HDMI 0" (node.nick for HDMI
+            // sinks): a slot number, not a monitor name.
+            /^hdmi\s+\d+$/.test(normalized) ||
+            /^displayport\s+\d+$/.test(normalized);
     }
 
     _looksLikeTechnicalDeviceName(label) {
@@ -989,6 +1047,33 @@ export default class AudioDeviceSwitcher extends Extension {
         return this._makeStableKey([
             ['name', this._stableIdentityLabelForDevice(dev, direction)],
         ]);
+    }
+
+    _bluetoothMacForDevice(dev, direction) {
+        const pattern = /^bluez_(?:output|input)\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})\b/;
+        const streamName = this._streamForDevice(dev)?.get_name?.() ?? '';
+        let match = streamName.match(pattern);
+
+        if (!match) {
+            const nodeName =
+                this._pipeWireMetadataForDevice(dev, direction)?.nodeName ?? '';
+            match = nodeName.match(pattern);
+        }
+
+        return match ? match[1].toUpperCase().replaceAll('_', ':') : '';
+    }
+
+    _isBluetoothDevice(dev, direction) {
+        return !!this._bluetoothMacForDevice(dev, direction);
+    }
+
+    _preferredSinkLooksBluetooth(storedKey) {
+        const parts = parseStoredKey(storedKey);
+        if (parts.has('bluez'))
+            return true;
+
+        const name = this._normalizeIdentityLabel(parts.get('name') ?? '');
+        return name === 'headset' || name === 'handsfree';
     }
 
     _stableKeyAliasesForDevice(dev, direction) {
@@ -2042,6 +2127,9 @@ export default class AudioDeviceSwitcher extends Extension {
 
         // Preferred sink already exists — nothing to do
         if (preferredDevice) {
+            if (this._isBluetoothDevice(preferredDevice, 'output'))
+                this._preferredSinkIsBluetooth = true;
+
             if (this._wentThroughRestart && !this._restartRestoreTriggered) {
                 this._restartRestoreTriggered = true;
                 this._logDebug('Preferred output returned after restart — forcing immediate restore');
@@ -2057,6 +2145,18 @@ export default class AudioDeviceSwitcher extends Extension {
                 'that no longer matches the current monitor audio labels; ' +
                 'skipping WirePlumber restart. Re-select the monitor once to ' +
                 'migrate it to the new monitor-based ID.');
+            return;
+        }
+
+        // Never restart WirePlumber for a missing Bluetooth preferred
+        // output: a WP restart drops the A2DP/HFP connection and resets
+        // BlueZ profile negotiation, so restarting while the headset is
+        // (re)connecting only makes it reconnect repeatedly. Bluetooth
+        // sinks appear on their own once the profile is negotiated.
+        if (this._preferredSinkIsBluetooth ||
+            this._preferredSinkLooksBluetooth(preferredSink)) {
+            this._logDebug(`[ADS] Bluetooth preferred output "${preferredSink}" ` +
+                'not present yet — not restarting WirePlumber.');
             return;
         }
 
@@ -2087,6 +2187,13 @@ export default class AudioDeviceSwitcher extends Extension {
                     this._wentThroughRestart = false;
                     this._wpRestartCount = 0;
                     this._applyPreferredSink(preferredSink, {force});
+                    return GLib.SOURCE_REMOVE;
+                }
+
+                if (this._preferredSinkIsBluetooth ||
+                    this._preferredSinkLooksBluetooth(preferredSink)) {
+                    this._logDebug(`[ADS] Bluetooth preferred output "${preferredSink}" ` +
+                        'still not present — not restarting WirePlumber.');
                     return GLib.SOURCE_REMOVE;
                 }
 
