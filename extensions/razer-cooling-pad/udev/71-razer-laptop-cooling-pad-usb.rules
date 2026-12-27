@@ -1,0 +1,2 @@
+# Allow user-space Python hidapi / libusb access to the Razer Laptop Cooling Pad fan-control interface.
+SUBSYSTEM=="usb", ATTR{idVendor}=="1532", ATTR{idProduct}=="0f43", MODE="0660", GROUP="plugdev", TAG+="uaccess"
