@@ -351,7 +351,8 @@ export default class ClipboardPickerPreferences extends ExtensionPreferences {
                 `${state.favorites.length} favorite(s), ` +
                 `${state.history.length} history entr${state.history.length === 1 ? 'y' : 'ies'}`;
         } catch (e) {
-            this._countsRow.subtitle = `Could not read the store: ${e.message}`;
+            this._countsRow.subtitle = escapeMarkup(
+                `Could not read the store: ${e.message}`);
         }
     }
 

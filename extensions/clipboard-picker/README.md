@@ -30,8 +30,9 @@ from your favorites or your clipboard history instead of re-copying things.
 
 ## How it works
 
-The extension watches the GNOME clipboard (`St.Clipboard` owner changes,
-with fallbacks) and records plain-text copies. Selecting an item in the
+The extension watches GNOME clipboard ownership changes (via
+`MetaSelection`, with `St.Clipboard` and polling fallbacks) and records
+plain-text copies. Selecting an item in the
 picker copies it back to the system clipboard — you then paste as usual
 with `Ctrl+V`; no synthetic paste is attempted, since that is unreliable
 under Wayland.

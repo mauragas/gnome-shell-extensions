@@ -311,19 +311,24 @@ export function updateFavorite(state, entryId, changes = {}) {
     if (!entry)
         return false;
 
-    if (typeof changes.label === 'string')
-        entry.label = changes.label;
+    // Validate everything before mutating, so a rejected edit leaves the
+    // entry completely unchanged (including its label).
+    let normalizedText = null;
     if (typeof changes.text === 'string') {
-        const normalized = normalizeText(changes.text);
-        if (normalized.trim() === '' ||
-            textByteLength(normalized) > MAX_ITEM_BYTES)
+        normalizedText = normalizeText(changes.text);
+        if (normalizedText.trim() === '' ||
+            textByteLength(normalizedText) > MAX_ITEM_BYTES)
             return false;
         const clash = state.favorites.some(item =>
-            item.id !== entry.id && item.text === normalized);
+            item.id !== entry.id && item.text === normalizedText);
         if (clash)
             return false;
-        entry.text = normalized;
     }
+
+    if (typeof changes.label === 'string')
+        entry.label = changes.label;
+    if (normalizedText !== null)
+        entry.text = normalizedText;
     return true;
 }
 

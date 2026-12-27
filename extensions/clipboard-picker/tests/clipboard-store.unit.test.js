@@ -184,6 +184,11 @@ test('updateFavorite edits label/text and rejects collisions', () => {
     assert.equal(first.text, 'edited');
     assert.equal(updateFavorite(state, first.id, {text: 'second'}), false);
     assert.equal(first.text, 'edited', 'colliding edit rejected wholesale');
+    assert.equal(
+        updateFavorite(state, first.id, {text: 'second', label: 'SNEAKY'}),
+        false);
+    assert.equal(first.label, 'First!',
+        'rejected edit must not partially apply the label either');
     assert.equal(updateFavorite(state, first.id, {text: '  '}), false);
     assert.equal(updateFavorite(state, 'missing', {label: 'x'}), false);
     assert.equal(second.text, 'second');

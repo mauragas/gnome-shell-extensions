@@ -135,9 +135,18 @@ export class ClipboardPicker {
     refreshState(state) {
         if (!state || this._closed)
             return;
+        // Preserve the selected entry by id across the refresh (a newly
+        // recorded copy shifts indices in the history list).
+        const selectedId = this._state ? this._selectedEntry()?.id : null;
         this._state = state;
         if (this._tab === 'history' && !this._historyEnabled)
             this._tab = 'favorites';
+        if (selectedId) {
+            const index = this._visibleEntries()
+                .findIndex(entry => entry.id === selectedId);
+            if (index >= 0)
+                this._selectedIndex = index;
+        }
         this._render();
     }
 

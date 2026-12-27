@@ -17,7 +17,6 @@ import {
     pinHistoryEntry,
     removeEntry,
     shouldRecord,
-    togglePinByText,
     unpinByText,
     wipeHistory,
 } from './lib/clipboard-store.js';
@@ -52,6 +51,9 @@ export default class ClipboardPickerExtension extends Extension {
         this._selfCopyText = null;
         this._selfCopyAtUs = 0;
         this._clipboard = null;
+        this._indicator = null;
+        this._indicatorIcon = null;
+        this._indicatorMenuOpenId = null;
 
         try {
             this._clipboard = St.Clipboard.get_default();

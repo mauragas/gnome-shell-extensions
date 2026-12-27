@@ -38,30 +38,77 @@ export function getStoreFile() {
     return Gio.File.new_for_path(getStorePath());
 }
 
-export function loadStoreFile() {
+function backupCorruptStoreFile() {
+    // Best-effort copy of an unreadable/corrupt store next to the original,
+    // so the next save does not silently destroy the only copy of the data.
     try {
         const [ok, contents] = getStoreFile().load_contents(null);
         if (!ok)
-            return deserialize('');
-        return deserialize(new TextDecoder().decode(contents));
+            return;
+        const backupFile = Gio.File.new_for_path(`${getStorePath()}.bak`);
+        backupFile.replace_contents(
+            contents, null, false,
+            Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        GLib.chmod(`${getStorePath()}.bak`, 0o600);
     } catch {
-        // Missing file (first run) or unreadable contents: start empty.
+        // Backup is best-effort; starting empty is the fallback.
+    }
+}
+
+export function loadStoreFile() {
+    const exists = GLib.file_test(getStorePath(), GLib.FileTest.IS_REGULAR);
+    let contents;
+    try {
+        const [ok, loaded] = getStoreFile().load_contents(null);
+        if (!ok) {
+            if (exists)
+                backupCorruptStoreFile();
+            return deserialize('');
+        }
+        contents = new TextDecoder().decode(loaded);
+    } catch {
+        if (exists)
+            backupCorruptStoreFile();
         return deserialize('');
     }
+
+    if (contents.trim() === '')
+        return deserialize('');
+
+    try {
+        JSON.parse(contents);
+    } catch {
+        backupCorruptStoreFile();
+        return deserialize('');
+    }
+    return deserialize(contents);
 }
 
 export function saveStoreFile(state) {
     const dirPath = getStoreDirPath();
     GLib.mkdir_with_parents(dirPath, 0o700);
+    GLib.chmod(dirPath, 0o700);
 
-    const tmpPath = `${getStorePath()}.tmp`;
+    // Unique temp name per write: the Shell and Preferences processes can
+    // save concurrently, and a shared `.tmp` path would let one process's
+    // rename steal the other's temp file.
+    const tmpPath = `${getStorePath()}.tmp-${GLib.random_int_range(0, 1 << 30)}`;
     const tmpFile = Gio.File.new_for_path(tmpPath);
-    const bytes = new TextEncoder().encode(serialize(state));
-    tmpFile.replace_contents(
-        bytes, null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
-    GLib.chmod(tmpPath, 0o600);
-    tmpFile.move(
-        getStoreFile(), Gio.FileCopyFlags.OVERWRITE, null, null);
+    try {
+        const bytes = new TextEncoder().encode(serialize(state));
+        tmpFile.replace_contents(
+            bytes, null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        GLib.chmod(tmpPath, 0o600);
+        tmpFile.move(
+            getStoreFile(), Gio.FileCopyFlags.OVERWRITE, null, null);
+    } catch (e) {
+        try {
+            GLib.unlink(tmpPath);
+        } catch {
+            // Temp file may not exist if replace_contents itself failed.
+        }
+        throw e;
+    }
     GLib.chmod(getStorePath(), 0o600);
 }
 
