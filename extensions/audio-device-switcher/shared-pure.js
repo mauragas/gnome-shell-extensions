@@ -1,14 +1,20 @@
+// ALSA pcm*/info files use "key: value" lines, while ELD files
+// (/proc/asound/card*/eld#*) use tab-separated "key\t\tvalue" lines with
+// no colon at all. Accept either separator (whichever comes first) so
+// ELD monitor names actually parse instead of yielding an empty map.
 export function parseColonFile(text) {
     const values = new Map();
 
     for (const line of text.split('\n')) {
-        const sep = line.indexOf(':');
-        if (sep === -1)
+        const match = line.match(/^([^:\t]+?)(?::\s*|\t+)(.*)$/);
+        if (!match)
             continue;
 
-        const key = line.substring(0, sep).trim();
-        const value = line.substring(sep + 1).trim();
-        values.set(key, value);
+        const key = match[1].trim();
+        if (!key)
+            continue;
+
+        values.set(key, match[2].trim());
     }
 
     return values;

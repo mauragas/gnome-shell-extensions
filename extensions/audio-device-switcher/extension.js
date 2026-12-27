@@ -407,7 +407,17 @@ export default class AudioDeviceSwitcher extends Extension {
                     return;
 
                 this._pipeWireNodeMetadata = metadata;
-                this._syncStabilizedOutputs({reason: 'PipeWire metadata refresh'});
+                // Lazy, label-only refresh: opening the menu (or any other
+                // metadata poll) must never restart WirePlumber just
+                // because a node.nick/description changed — a WP restart
+                // drops Bluetooth A2DP/HFP and interrupts playback.
+                // allowRestart: false still writes updated WP config
+                // files, which take effect on the next natural WP start;
+                // an explicit prefs toggle still restarts immediately.
+                this._syncStabilizedOutputs({
+                    reason: 'PipeWire metadata refresh',
+                    allowRestart: false,
+                });
                 this._scheduleRebuild();
             })
             .catch(e =>
@@ -532,7 +542,8 @@ export default class AudioDeviceSwitcher extends Extension {
         if (direction !== 'output')
             return null;
 
-        const apiAlsaPath = this._pipeWireMetadataForDevice(dev, direction)?.apiAlsaPath ?? '';
+        const pwMetadata = this._pipeWireMetadataForDevice(dev, direction);
+        const apiAlsaPath = pwMetadata?.apiAlsaPath ?? '';
         if (apiAlsaPath) {
             const metadata = this._alsaHdmiMetadata.get(apiAlsaPath) ?? null;
             if (metadata)
@@ -545,8 +556,23 @@ export default class AudioDeviceSwitcher extends Extension {
         // alsa_output.pci-....HiFi__hw_Generic_3__sink -> hw:Generic,3
         const streamName = this._streamForDevice(dev)?.get_name?.() ?? '';
         const match = streamName.match(/hw_(.+)_(\d+)__sink$/);
-        if (match)
-            return this._alsaHdmiMetadata.get(`hw:${match[1]},${match[2]}`) ?? null;
+        if (match) {
+            const metadata = this._alsaHdmiMetadata.get(`hw:${match[1]},${match[2]}`) ?? null;
+            if (metadata)
+                return metadata;
+        }
+
+        // Last resort: WirePlumber's node.nick for HDMI sinks is the raw
+        // ALSA name ("HDMI 0"), which is exactly the ELD HDMI index. Use
+        // it only when it identifies a single ELD entry across all cards.
+        const nickMatch = (pwMetadata?.nodeNick?.trim() ?? '').match(/^hdmi\s+(\d+)$/i);
+        if (nickMatch) {
+            const hdmiIndex = Number.parseInt(nickMatch[1], 10);
+            const matches = [...this._alsaHdmiMetadata.values()]
+                .filter(entry => entry.hdmiIndex === hdmiIndex);
+            if (matches.length === 1)
+                return matches[0];
+        }
 
         return null;
     }
@@ -562,7 +588,11 @@ export default class AudioDeviceSwitcher extends Extension {
             normalized === 'digital output (s/pdif)' ||
             normalized === 'digital output' ||
             /^hdmi(\s*\/\s*displayport)?(\s+\d+)? output$/.test(normalized) ||
-            /^displayport(\s+\d+)? output$/.test(normalized);
+            /^displayport(\s+\d+)? output$/.test(normalized) ||
+            // Bare ALSA/PipeWire nick, e.g. "HDMI 0" (node.nick for HDMI
+            // sinks): a slot number, not a monitor name.
+            /^hdmi\s+\d+$/.test(normalized) ||
+            /^displayport\s+\d+$/.test(normalized);
     }
 
     _looksLikeTechnicalDeviceName(label) {
