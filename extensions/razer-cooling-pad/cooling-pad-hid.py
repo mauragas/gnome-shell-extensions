@@ -77,6 +77,8 @@ NOTIFY_APP_NAME = "Razer Cooling Pad"
 # since the user may not be at the screen when it first appears.
 INITIAL_NOTIFICATION_EXPIRE_MS = 0
 OVERHEAT_NOTIFICATION_EXPIRE_MS = 120_000
+PAD_OFF_RGB = (255, 0, 0)
+PAD_ON_RGB = (0, 255, 0)
 
 
 class RazerProtocolError(RuntimeError):
@@ -708,6 +710,9 @@ class PadWatchState:
     notification_id: int | None = None
     last_check_at: float | None = None
     no_sensors_logged: bool = False
+    # Last LED color successfully applied by the watcher; intentionally not
+    # cleared by reset(), which only ends the notification episode.
+    applied_color: tuple[int, int, int] | None = None
 
     def reset(self) -> None:
         self.off_since = None
@@ -1010,6 +1015,35 @@ def evaluate_pad_watch(
     return state
 
 
+def _write_watch_color(red: int, green: int, blue: int) -> None:
+    result = write_static_color(red, green, blue)
+    if result.get("ok") is not True:
+        raise RazerProtocolError(str(result.get("error") or "LED update failed."))
+
+
+def apply_watch_color(
+    state: PadWatchState,
+    info: dict[str, object],
+    *,
+    off: bool,
+    color_writer: Callable[[int, int, int], object] = _write_watch_color,
+) -> None:
+    if info.get("present") is not True:
+        state.applied_color = None
+        return
+
+    desired = PAD_OFF_RGB if off else PAD_ON_RGB
+    if state.applied_color == desired:
+        return
+
+    try:
+        color_writer(*desired)
+    except (OSError, RazerProtocolError, ValueError) as exc:
+        _watch_log(f"LED color update failed: {exc}")
+        return
+    state.applied_color = desired
+
+
 def run_pad_watch_tick(
     state: PadWatchState,
     info: dict[str, object],
@@ -1018,6 +1052,7 @@ def run_pad_watch_tick(
     fan_status_reader: Callable[[dict[str, object]], dict[str, object]] = read_actual_fan_status,
     readings_reader: Callable[[], list[ThermalReading]] = read_temperatures,
     notifier: Notifier = send_notification,
+    color_writer: Callable[[int, int, int], object] = _write_watch_color,
 ) -> PadWatchState:
     current = time.monotonic() if now is None else now
     if (
@@ -1029,6 +1064,7 @@ def run_pad_watch_tick(
 
     fan_status = fan_status_reader(info) if info.get("present") is True else {}
     off = is_pad_off(info, fan_status)
+    apply_watch_color(state, info, off=off, color_writer=color_writer)
     readings = readings_reader() if off else []
     return evaluate_pad_watch(state, now=current, off=off, readings=readings, notifier=notifier)
 

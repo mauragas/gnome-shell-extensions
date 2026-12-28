@@ -11,7 +11,7 @@ This folder lives in this repository at `extensions/razer-cooling-pad/`:
 
 It provides two actions:
 
-- `apply` — store the default profile, set fan speed to `18%`, and keep RGB lighting solid red when the pad appears later or reconnects
+- `apply` — store the default profile, set fan speed to `18%`, and set RGB lighting to the fan-off red; while the daemon runs it switches the lighting to bright green whenever the fan is actually running (see "Off / overheating alerts")
 - `shutdown` — stop the active profile daemon, release fan control, switch the LEDs off, and return the pad to normal mode when it is still connected
 
 The included installer copies the wrapper plus the helper into `~/.local/lib/razer-cooling-pad/` and installs a persistent user `systemd` service so the profile daemon runs for the full user session and releases control automatically when the service stops.
@@ -37,6 +37,7 @@ The profile daemon also watches whether the pad is actually cooling:
 - After boot/login, and again on every later on→off transition, there is a **20s grace period**. If the pad is on by then, no notification is sent. If it is still off, exactly **one** notification is sent, including a snapshot of current temperatures when sensors are readable. That initial notification is persistent (it stays until dismissed), since at boot you may not be at the screen when it first appears; if the desktop notification service is not up yet when the daemon first tries, the send is retried every poll until it gets through.
 - While the pad stays off, temperatures are polled every 5s. When any component reaches its threshold, a critical notification listing the offending temperatures is sent and repeated at most every **60s**, replacing the previous notification instead of stacking new ones.
 - Turning the pad back on stops the alerts silently (no confirmation notification) and resets the episode, so the next off period gets a fresh grace period and initial notification.
+- The LED color mirrors the cooling state whenever the pad is present: **red while the fan is off, bright green `(0, 255, 0)` while it is running**, updated within one poll of a transition (only on change; write failures are logged and retried next poll). This overrides the static color from `apply` while the daemon runs — if you recolor the pad manually, the watcher will change it back to the state color.
 
 | Component | Threshold |
 | --- | --- |
@@ -200,7 +201,7 @@ Run the command from this directory (`extensions/razer-cooling-pad/`).
 
 ## Default profile
 
-The default profile is fan `18%` with solid red (`255 0 0`) lighting. It is defined in two places that must be kept in sync:
+The default profile is fan `18%` with red (`255 0 0`) lighting while the fan is off; the daemon switches the lighting to bright green `(0, 255, 0)` while the fan is running (constants `PAD_OFF_RGB` / `PAD_ON_RGB` in `cooling-pad-hid.py`). It is defined in two places that must be kept in sync:
 
 - `DEFAULT_FAN_PERCENT` / `DEFAULT_RED_RGB` in `razer_cooling_pad.py` (used by manual `apply`)
 - the `profile-daemon 18 255 0 0` arguments in `systemd/razer-cooling-pad.service` (used at login)

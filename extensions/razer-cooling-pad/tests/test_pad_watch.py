@@ -412,25 +412,113 @@ class RunPadWatchTickTests(unittest.TestCase):
             return LOW_READINGS
 
         notifier = FakeNotifier()
+        color_calls: list[tuple[int, int, int]] = []
+
+        def color_writer(red, green, blue):
+            color_calls.append((red, green, blue))
+
         absent = {"present": False}
         cooling_pad_hid.run_pad_watch_tick(
             state, absent, now=0.0, fan_status_reader=fan_reader,
             readings_reader=readings_reader, notifier=notifier,
+            color_writer=color_writer,
         )
         cooling_pad_hid.run_pad_watch_tick(
             state, absent, now=3.0, fan_status_reader=fan_reader,
             readings_reader=readings_reader, notifier=notifier,
+            color_writer=color_writer,
         )
         self.assertEqual(fan_calls, [])
         self.assertEqual(len(reading_calls), 1)
+        self.assertEqual(color_calls, [])
 
         present = {"present": True}
         cooling_pad_hid.run_pad_watch_tick(
             state, present, now=5.0, fan_status_reader=fan_reader,
             readings_reader=readings_reader, notifier=notifier,
+            color_writer=color_writer,
         )
         self.assertEqual(fan_calls, [present])
         self.assertEqual(state.off_since, 0.0)
+        # Fan readback known at 0 RPM while present counts as off: red applied.
+        self.assertEqual(color_calls, [cooling_pad_hid.PAD_OFF_RGB])
+
+    def test_color_follows_pad_state_and_only_changes_on_transition(self) -> None:
+        state = cooling_pad_hid.PadWatchState()
+        rpm = [1000]
+        color_calls: list[tuple[int, int, int]] = []
+
+        def fan_reader(info):
+            return {"fanStatusKnown": True, "rpm": rpm[0]}
+
+        def color_writer(red, green, blue):
+            color_calls.append((red, green, blue))
+
+        def tick(now):
+            cooling_pad_hid.run_pad_watch_tick(
+                state, {"present": True}, now=now, fan_status_reader=fan_reader,
+                readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
+                color_writer=color_writer,
+            )
+
+        tick(0.0)
+        tick(5.0)
+        self.assertEqual(color_calls, [cooling_pad_hid.PAD_ON_RGB])
+        self.assertEqual(state.applied_color, cooling_pad_hid.PAD_ON_RGB)
+
+        rpm[0] = 0
+        tick(10.0)
+        tick(15.0)
+        self.assertEqual(
+            color_calls,
+            [cooling_pad_hid.PAD_ON_RGB, cooling_pad_hid.PAD_OFF_RGB],
+        )
+        self.assertEqual(state.applied_color, cooling_pad_hid.PAD_OFF_RGB)
+
+    def test_color_failure_is_not_applied_and_retries_next_tick(self) -> None:
+        state = cooling_pad_hid.PadWatchState()
+        color_calls: list[tuple[int, int, int]] = []
+
+        def failing_writer(red, green, blue):
+            color_calls.append((red, green, blue))
+            raise cooling_pad_hid.RazerProtocolError("led write failed")
+
+        def fan_reader(info):
+            return {"fanStatusKnown": True, "rpm": 1000}
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            cooling_pad_hid.run_pad_watch_tick(
+                state, {"present": True}, now=0.0, fan_status_reader=fan_reader,
+                readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
+                color_writer=failing_writer,
+            )
+        self.assertIsNone(state.applied_color)
+
+        def succeeding_writer(red, green, blue):
+            color_calls.append((red, green, blue))
+
+        cooling_pad_hid.run_pad_watch_tick(
+            state, {"present": True}, now=5.0, fan_status_reader=fan_reader,
+            readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
+            color_writer=succeeding_writer,
+        )
+        self.assertEqual(state.applied_color, cooling_pad_hid.PAD_ON_RGB)
+        self.assertEqual(len(color_calls), 2)
+
+    def test_absent_pad_clears_applied_color_without_writing(self) -> None:
+        state = cooling_pad_hid.PadWatchState()
+        state.applied_color = cooling_pad_hid.PAD_ON_RGB
+        color_calls: list[tuple[int, int, int]] = []
+
+        cooling_pad_hid.run_pad_watch_tick(
+            state, {"present": False}, now=0.0,
+            fan_status_reader=lambda info: {},
+            readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
+            color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+        )
+
+        self.assertEqual(color_calls, [])
+        self.assertIsNone(state.applied_color)
 
 
 def _fan_value_response(raw: int) -> bytearray:
