@@ -7,11 +7,17 @@ import {ExtensionPreferences}
     from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
 import {
+    HOURS_PER_DAY,
+    MAX_HISTORY_MAX_AGE_HOURS,
     MAX_ITEM_BYTES,
+    clampHistoryMaxAgeHours,
+    countExpiredHistory,
+    describeHistoryMaxAge,
     entrySnippet,
     entryTitle,
     moveFavorite,
     pinByText,
+    pruneExpiredHistory,
     removeEntry,
     textByteLength,
     updateFavorite,
@@ -94,9 +100,11 @@ export default class ClipboardPickerPreferences extends ExtensionPreferences {
             this._buildBehaviorGroup(page);
             this._buildFavoritesGroup(page);
             this._buildStorageGroup(page);
+            this._buildCleanupPage(window);
 
             this._rebuildFavoritesList();
             this._refreshCounts();
+            this._refreshExpiredCount();
 
             window.connect('close-request', () => {
                 for (const id of this._signalIds ?? [])
@@ -254,6 +262,228 @@ export default class ClipboardPickerPreferences extends ExtensionPreferences {
             this._showFavoriteEditor(null);
         });
         group.add(addRow);
+    }
+
+    // Dedicated second page: when recorded history is cleaned up
+    // automatically — on every startup (login/reboot/Shell restart) and/or
+    // by age (entries older than N hours or days).
+    _buildCleanupPage(window) {
+        const settings = this._settings;
+        const page = new Adw.PreferencesPage({
+            title: 'History Cleanup',
+            icon_name: 'view-refresh-symbolic',
+        });
+        window.add(page);
+
+        const group = new Adw.PreferencesGroup({
+            title: 'Automatic Cleanup',
+            description: 'Choose when recorded history is deleted on its ' +
+                'own. Favorites are never deleted by automatic cleanup. ' +
+                'To delete everything right now, use “Clear History” on ' +
+                'the Clipboard Picker page.',
+        });
+        page.add(group);
+
+        const clearOnStartupRow = new Adw.SwitchRow({
+            title: 'Clear History on Startup',
+            subtitle: 'Delete all history each time GNOME Shell starts — ' +
+                'after a reboot, after logging back in, or after a Shell ' +
+                'restart. Takes effect at the next start (turning this on ' +
+                'does not delete anything immediately). Favorites are kept.',
+            subtitle_lines: 0,
+        });
+        settings.bind('clear-history-on-startup', clearOnStartupRow, 'active',
+            Gio.SettingsBindFlags.DEFAULT);
+        group.add(clearOnStartupRow);
+
+        // Max-age row: amount spin button + Hours/Days unit dropdown.
+        // 0 means “Never” (age cleanup off). Stored as hours.
+        this._maxAgeSyncing = false;
+        this._maxAgeRow = new Adw.ActionRow({
+            title: 'Delete Entries Older Than',
+            subtitle_lines: 0,
+        });
+        group.add(this._maxAgeRow);
+
+        this._maxAgeSpin = new Gtk.SpinButton({
+            valign: Gtk.Align.CENTER,
+            tooltip_text: 'Age limit; 0 disables age-based cleanup',
+        });
+        this._maxAgeSpin.get_adjustment().set_lower(0);
+        this._maxAgeSpin.get_adjustment().set_page_increment(1);
+        this._maxAgeSpin.get_adjustment().set_step_increment(1);
+        this._maxAgeRow.add_suffix(this._maxAgeSpin);
+
+        const unitModel = new Gtk.StringList();
+        unitModel.append('Hours');
+        unitModel.append('Days');
+        this._maxAgeUnit = new Gtk.DropDown({
+            model: unitModel,
+            valign: Gtk.Align.CENTER,
+            tooltip_text: 'Unit for the age limit',
+        });
+        this._maxAgeRow.add_suffix(this._maxAgeUnit);
+
+        this._maxAgeSpin.connect('value-changed', () => {
+            if (this._maxAgeSyncing)
+                return;
+            const hours = this._spinValueToHours();
+            if (hours !== settings.get_int('history-max-age-hours'))
+                settings.set_int('history-max-age-hours', hours);
+        });
+        this._maxAgeUnit.connect('notify::selected', () => {
+            if (this._maxAgeSyncing)
+                return;
+            this._maxAgeUnitTouched = true;
+            // Switching unit only re-displays the current limit in the
+            // new unit (rounded); the stored value changes when the
+            // amount is edited.
+            this._syncMaxAgeControls();
+        });
+        this._signalIds.push(
+            settings.connect('changed::history-max-age-hours', () => {
+                this._syncMaxAgeControls();
+                this._refreshExpiredCount();
+            }));
+        this._syncMaxAgeControls();
+
+        this._expiredRow = new Adw.ActionRow({
+            title: 'Entries Past the Age Limit',
+            subtitle: '…',
+            subtitle_lines: 0,
+        });
+        group.add(this._expiredRow);
+
+        const cleanNowBtn = new Gtk.Button({
+            label: 'Clean Old Entries Now',
+            valign: Gtk.Align.CENTER,
+            css_classes: ['destructive-action'],
+        });
+        cleanNowBtn.connect('clicked', () => this._cleanExpiredNow());
+        const cleanNowRow = new Adw.ActionRow({
+            title: 'Clean Old Entries Now',
+            subtitle: 'Apply the age limit immediately, instead of waiting ' +
+                'for the next automatic check',
+            subtitle_lines: 0,
+        });
+        cleanNowRow.add_suffix(cleanNowBtn);
+        group.add(cleanNowRow);
+    }
+
+    _maxAgeUnitIsDays() {
+        return (this._maxAgeUnit?.selected ?? 0) === 1;
+    }
+
+    _spinValueToHours() {
+        const amount = this._maxAgeSpin.get_value_as_int();
+        const hours = this._maxAgeUnitIsDays()
+            ? amount * HOURS_PER_DAY
+            : amount;
+        return clampHistoryMaxAgeHours(hours);
+    }
+
+    _syncMaxAgeControls() {
+        if (!this._maxAgeSpin || !this._maxAgeUnit)
+            return;
+        const settings = this._settings;
+        const hours = clampHistoryMaxAgeHours(
+            settings.get_int('history-max-age-hours'));
+        const inDays = hours >= HOURS_PER_DAY && hours % HOURS_PER_DAY === 0;
+
+        this._maxAgeSyncing = true;
+        try {
+            // Until the user picks a unit themselves, infer it from the
+            // stored value (whole days display as Days); afterwards keep
+            // the user's choice while editing.
+            if (!this._maxAgeUnitTouched)
+                this._maxAgeUnit.set_selected(inDays ? 1 : 0);
+            const days = this._maxAgeUnitIsDays();
+            const adjustment = this._maxAgeSpin.get_adjustment();
+            adjustment.set_upper(days
+                ? MAX_HISTORY_MAX_AGE_HOURS / HOURS_PER_DAY
+                : MAX_HISTORY_MAX_AGE_HOURS);
+            const shown = days ? Math.round(hours / HOURS_PER_DAY) : hours;
+            this._maxAgeSpin.set_value(shown);
+        } finally {
+            this._maxAgeSyncing = false;
+        }
+
+        const text = describeHistoryMaxAge(hours);
+        this._maxAgeRow.subtitle = hours === 0
+            ? escapeMarkup('Never — entries are kept until the history ' +
+                'limit evicts them or you clear history manually. ' +
+                'Set an amount above 0 to enable.')
+            : escapeMarkup(`Older than ${text} — checked every few ` +
+                'minutes and whenever the picker opens.');
+    }
+
+    _refreshExpiredCount() {
+        if (!this._expiredRow)
+            return;
+        const hours = clampHistoryMaxAgeHours(
+            this._settings.get_int('history-max-age-hours'));
+        if (hours === 0) {
+            this._expiredRow.subtitle =
+                'Age cleanup is off, so no entries expire.';
+            return;
+        }
+        try {
+            const state = loadStoreFile();
+            const count = countExpiredHistory(state,
+                {maxAgeHours: hours, now: Date.now()});
+            this._expiredRow.subtitle = count === 0
+                ? `No entries older than ${describeHistoryMaxAge(hours)}.`
+                : `${count} entr${count === 1 ? 'y' : 'ies'} older than ` +
+                    `${describeHistoryMaxAge(hours)} will be deleted at the ` +
+                    'next automatic check (or now, below).';
+        } catch (e) {
+            this._expiredRow.subtitle = escapeMarkup(
+                `Could not read the store: ${e.message}`);
+        }
+    }
+
+    _cleanExpiredNow() {
+        const hours = clampHistoryMaxAgeHours(
+            this._settings.get_int('history-max-age-hours'));
+        if (hours === 0) {
+            showErrorDialog(this._windowForDialogs(),
+                'Age cleanup is off',
+                'Set “Delete Entries Older Than” to an amount above 0 ' +
+                'first — or use “Clear History” on the Clipboard Picker ' +
+                'page to delete all history now.');
+            return;
+        }
+        let count = 0;
+        try {
+            count = countExpiredHistory(loadStoreFile(),
+                {maxAgeHours: hours, now: Date.now()});
+        } catch (e) {
+            console.error(`[clipboard-picker prefs] expired count failed: ${e.message}`);
+        }
+        if (count === 0) {
+            showErrorDialog(this._windowForDialogs(),
+                'Nothing to clean',
+                `No history entries are older than ${describeHistoryMaxAge(hours)}.`);
+            return;
+        }
+        showConfirmDialog(this._windowForDialogs(), {
+            heading: 'Clean old entries now?',
+            body: `${count} entr${count === 1 ? 'y' : 'ies'} older than ` +
+                `${describeHistoryMaxAge(hours)} will be deleted. Favorites are kept.`,
+            confirmLabel: 'Clean Old Entries',
+        }, () => {
+            try {
+                updateStoreFile(store => {
+                    const removed = pruneExpiredHistory(store,
+                        {maxAgeHours: hours, now: Date.now()});
+                    return removed > 0 ? removed : false;
+                });
+            } catch (e) {
+                console.error(`[clipboard-picker prefs] manual cleanup failed: ${e.message}`);
+            }
+            this._refreshExpiredCount();
+            this._refreshCounts();
+        });
     }
 
     _buildStorageGroup(page) {

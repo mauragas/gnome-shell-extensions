@@ -23,6 +23,14 @@ export const MAX_ITEM_BYTES = 100 * 1024;
 export const MIN_HISTORY_LIMIT = 10;
 export const MAX_HISTORY_LIMIT = 500;
 export const DEFAULT_HISTORY_LIMIT = 100;
+// History retention (automatic age-based cleanup). 0 hours disables it;
+// otherwise history entries older than the limit are deleted. One year is
+// generous headroom over the day-based values offered in Preferences.
+export const HISTORY_MAX_AGE_DISABLED_HOURS = 0;
+export const MAX_HISTORY_MAX_AGE_HOURS = 8760; // 365 days
+export const DEFAULT_HISTORY_MAX_AGE_HOURS = HISTORY_MAX_AGE_DISABLED_HOURS;
+export const MS_PER_HOUR = 3600_000;
+export const HOURS_PER_DAY = 24;
 
 let idCounter = 0;
 
@@ -35,6 +43,36 @@ export function clampHistoryLimit(value) {
     return Math.min(
         MAX_HISTORY_LIMIT,
         Math.max(MIN_HISTORY_LIMIT, Math.trunc(num)));
+}
+
+/**
+ * Clamp a history max-age (in hours) to the supported range.
+ * 0 disables age-based cleanup; non-finite input disables it too, so a
+ * corrupt setting can never wipe history.
+ */
+export function clampHistoryMaxAgeHours(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num))
+        return DEFAULT_HISTORY_MAX_AGE_HOURS;
+    return Math.min(
+        MAX_HISTORY_MAX_AGE_HOURS,
+        Math.max(HISTORY_MAX_AGE_DISABLED_HOURS, Math.trunc(num)));
+}
+
+/** Human-readable history max-age, e.g. 'Never', '6 hours', '1 day', '30 days'. */
+export function describeHistoryMaxAge(hours) {
+    const clamped = clampHistoryMaxAgeHours(hours);
+    if (clamped === HISTORY_MAX_AGE_DISABLED_HOURS)
+        return 'Never';
+    if (clamped === 1)
+        return '1 hour';
+    if (clamped < HOURS_PER_DAY)
+        return `${clamped} hours`;
+    if (clamped === HOURS_PER_DAY)
+        return '1 day';
+    if (clamped % HOURS_PER_DAY === 0)
+        return `${clamped / HOURS_PER_DAY} days`;
+    return `${clamped} hours`;
 }
 
 export function defaultIdFactory(now) {
@@ -335,6 +373,51 @@ export function updateFavorite(state, entryId, changes = {}) {
 export function wipeHistory(state) {
     state.history = [];
     return state;
+}
+
+/**
+ * Number of history entries that are older than `maxAgeHours` (0 = disabled,
+ * so the count is always 0). Entries with an unknown age (`createdAt` 0,
+ * e.g. normalized legacy/corrupt entries) count as expired once a limit is
+ * set: their true age is unknown and certainly not recent.
+ */
+export function countExpiredHistory(state, options = {}) {
+    const maxAgeHours = clampHistoryMaxAgeHours(options.maxAgeHours);
+    if (maxAgeHours === HISTORY_MAX_AGE_DISABLED_HOURS)
+        return 0;
+    const cutoff = resolveNow(options) - maxAgeHours * MS_PER_HOUR;
+    return (state?.history ?? []).filter(entry => entry.createdAt < cutoff).length;
+}
+
+/**
+ * Delete history entries older than `maxAgeHours`.
+ * Favorites are never touched: expiring a history copy whose text is also
+ * a favorite still leaves the favorite itself in place.
+ * @returns {number} how many history entries were removed
+ */
+export function pruneExpiredHistory(state, options = {}) {
+    const maxAgeHours = clampHistoryMaxAgeHours(options.maxAgeHours);
+    if (maxAgeHours === HISTORY_MAX_AGE_DISABLED_HOURS ||
+        !Array.isArray(state?.history))
+        return 0;
+    const cutoff = resolveNow(options) - maxAgeHours * MS_PER_HOUR;
+    const before = state.history.length;
+    state.history = state.history.filter(entry => entry.createdAt >= cutoff);
+    return before - state.history.length;
+}
+
+/**
+ * Apply the configured automatic cleanup in one step: clearing all history
+ * (e.g. on startup) wins over age-based pruning.
+ * @returns {{removed: number, clearedAll: boolean}}
+ */
+export function applyHistoryCleanup(state, options = {}) {
+    if (options.clearOnStartup) {
+        const removed = state?.history?.length ?? 0;
+        wipeHistory(state);
+        return {removed, clearedAll: true};
+    }
+    return {removed: pruneExpiredHistory(state, options), clearedAll: false};
 }
 
 export function wipeFavorites(state) {

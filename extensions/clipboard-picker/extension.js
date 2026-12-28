@@ -12,10 +12,12 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import {
     addToHistory,
+    applyHistoryCleanup,
     enforceHistoryCap,
     entryTitle,
     normalizeText,
     pinHistoryEntry,
+    pruneExpiredHistory,
     removeEntry,
     shouldRecord,
     unpinByText,
@@ -36,6 +38,11 @@ const POLL_INTERVAL_MS = 1000;
 const SELF_COPY_WINDOW_US = 10_000_000; // 10s in GLib monotonic microseconds
 const FAILURE_NOTIFY_THROTTLE_US = 30_000_000; // 30s per failure kind
 const QUICK_MENU_ITEM_LIMIT = 5;
+// How often age-based cleanup runs while the Shell stays up. Five minutes
+// keeps a 1-hour retention reasonably prompt without reloading the small
+// store file constantly; cleanup also runs at startup and is re-checked
+// whenever the picker is opened.
+const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 
 // ── Extension class ──────────────────────────────────────────────────────────
 export default class ClipboardPickerExtension extends Extension {
@@ -46,6 +53,7 @@ export default class ClipboardPickerExtension extends Extension {
         this._pasteTimeout = null;
         this._failureNotifyAt = {};
         this._pollTimeout = null;
+        this._cleanupTimeout = null;
         this._watcherTarget = null;
         this._watcherSignalId = null;
         this._keybindingRegistered = false;
@@ -75,14 +83,24 @@ export default class ClipboardPickerExtension extends Extension {
             this._store = {version: 1, favorites: [], history: []};
         }
 
+        // Automatic cleanup runs before the picker/menu exist, so a
+        // "clear on startup" (login/reboot/Shell restart) or an expired
+        // history never flashes stale entries.
+        this._applyStartupCleanup();
+
         this._picker = new ClipboardPicker({
             onPick: (entry, _tab) => this._copyFromPicker(entry.text),
             onTogglePin: (entry, tab) => this._togglePin(entry, tab),
             onDelete: (entry, tab) => this._deleteEntry(entry, tab),
+            onOpenPreferences: () => {
+                if (this._settings)
+                    this.openPreferences();
+            },
         });
 
         this._buildIndicator();
         this._setupWatcher();
+        this._startCleanupTimer();
         this._registerKeybinding();
         this._connectSettingsSignals();
         this._syncPanelIcon();
@@ -99,6 +117,10 @@ export default class ClipboardPickerExtension extends Extension {
         if (this._pollTimeout) {
             GLib.source_remove(this._pollTimeout);
             this._pollTimeout = null;
+        }
+        if (this._cleanupTimeout) {
+            GLib.source_remove(this._cleanupTimeout);
+            this._cleanupTimeout = null;
         }
         if (this._pasteTimeout) {
             GLib.source_remove(this._pasteTimeout);
@@ -150,6 +172,83 @@ export default class ClipboardPickerExtension extends Extension {
         this._selfCopyText = null;
         this._lastSeenText = null;
         this._settings = null;
+    }
+
+    // ── Automatic history cleanup ──────────────────────────────────────────
+    // Settings (Preferences → History Cleanup):
+    //  - clear-history-on-startup: wipe all history (favorites kept) every
+    //    time the extension starts — after a reboot/log-in or a Shell
+    //    restart. Toggling it on takes effect at the next start, not
+    //    immediately, so flipping the switch cannot destroy history by
+    //    accident.
+    //  - history-max-age-hours: delete entries older than N hours while
+    //    the Shell keeps running (0 = disabled).
+
+    _applyStartupCleanup() {
+        if (!this._settings)
+            return;
+        const clearOnStartup =
+            this._settings.get_boolean('clear-history-on-startup');
+        const maxAgeHours = this._settings.get_int('history-max-age-hours');
+        if (!clearOnStartup && maxAgeHours === 0)
+            return;
+        try {
+            const {state, result} = updateStoreFile(store => {
+                const outcome = applyHistoryCleanup(store, {
+                    clearOnStartup,
+                    maxAgeHours,
+                    now: Date.now(),
+                });
+                return outcome.removed > 0 ? outcome : false;
+            });
+            this._store = state;
+            if (result && result.removed > 0) {
+                console.log(`[clipboard-picker] startup cleanup removed ` +
+                    `${result.removed} histor${result.removed === 1 ? 'y entry' : 'y entries'}` +
+                    (result.clearedAll ? ' (cleared on startup)' : ' (expired)'));
+            }
+        } catch (e) {
+            console.error(`[clipboard-picker] startup cleanup failed: ${e.message}`);
+        }
+    }
+
+    _pruneExpiredHistory() {
+        if (!this._settings)
+            return 0;
+        const maxAgeHours = this._settings.get_int('history-max-age-hours');
+        if (maxAgeHours === 0)
+            return 0;
+        try {
+            const {state, result} = updateStoreFile(store => {
+                const removed = pruneExpiredHistory(store, {
+                    maxAgeHours,
+                    now: Date.now(),
+                });
+                return removed > 0 ? removed : false;
+            });
+            this._store = state;
+            const removed = typeof result === 'number' ? result : 0;
+            if (removed > 0)
+                this._picker?.refreshState?.(state);
+            return removed;
+        } catch (e) {
+            console.error(`[clipboard-picker] expired-history cleanup failed: ${e.message}`);
+            return 0;
+        }
+    }
+
+    _startCleanupTimer() {
+        const tick = () => {
+            this._cleanupTimeout = null;
+            if (!this._settings)
+                return GLib.SOURCE_REMOVE;
+            this._pruneExpiredHistory();
+            this._cleanupTimeout = GLib.timeout_add(
+                GLib.PRIORITY_DEFAULT, CLEANUP_INTERVAL_MS, tick);
+            return GLib.SOURCE_REMOVE;
+        };
+        this._cleanupTimeout = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, CLEANUP_INTERVAL_MS, tick);
     }
 
     // ── Clipboard watching ─────────────────────────────────────────────────
@@ -537,6 +636,10 @@ export default class ClipboardPickerExtension extends Extension {
 
         this._indicator?.menu?.close();
 
+        // Re-check expiry on open so entries that aged out while the
+        // screen was locked or the Shell was suspended never appear.
+        this._pruneExpiredHistory();
+
         let state;
         try {
             state = loadStoreFile();
@@ -763,6 +866,13 @@ export default class ClipboardPickerExtension extends Extension {
                 } catch (e) {
                     console.error(`[clipboard-picker] history cap failed: ${e.message}`);
                 }
+            }),
+            // No immediate action: "clear on startup" applies the next
+            // time the extension starts (see _applyStartupCleanup), and
+            // the periodic timer / picker-open check handle expiry.
+            // A new (or cleared) max-age, however, applies right away.
+            settings.connect('changed::history-max-age-hours', () => {
+                this._pruneExpiredHistory();
             }),
         ];
     }

@@ -19,7 +19,8 @@ from your favorites or your clipboard history instead of re-copying things.
   of the History list:
   `↑`/`↓` navigate, `Enter` copies the selection to the clipboard and
   closes, `Tab` switches Favorites/History, `Ctrl+P` pins/unpins, `Del`
-  deletes (with an inline confirm for favorites), `Esc` closes.
+  deletes (with an inline confirm for favorites), `Ctrl+,` (or the gear
+  button in the picker's header) opens Preferences, `Esc` closes.
 - **Panel icon** — top-bar clipboard icon (left-click opens the picker,
   right-click opens a quick menu with recent favorites/history, Clear
   History, and Preferences). The icon dims while history recording is off.
@@ -27,6 +28,13 @@ from your favorites or your clipboard history instead of re-copying things.
   Preferences stops recording **and deletes the stored history
   immediately**; favorites are kept and the History tab disappears from
   the picker. Turning it back on starts with a fresh, empty history.
+- **Automatic cleanup** — on the Preferences **History Cleanup** page you
+  can choose when history deletes itself: clear all of it every time
+  GNOME Shell starts (after a reboot, login, or Shell restart), and/or
+  delete entries older than a chosen age (in hours or days, e.g. 6 hours
+  or 30 days), checked every few minutes and whenever the picker opens.
+  Favorites are never deleted by automatic cleanup, and age cleanup can
+  also be applied on demand with "Clean Old Entries Now".
 - **Privacy guards** — nothing is recorded while the screen is locked,
   empty text and items over 100 KB are skipped, identical text is
   deduplicated (moved to the top of history instead), and picking an
@@ -128,6 +136,18 @@ gnome-extensions prefs clipboard-picker
 | Open Picker Shortcut   | `<Super>v`  | Shown in Preferences with a reset button; rebind with `gsettings` (below).  |
 | Favorites editor       | —           | Add/edit/label/reorder/delete favorites.                                    |
 | Clear History / Clear Favorites | —   | Delete stored history (favorites kept) or favorites (history kept).         |
+| Clear History on Startup (History Cleanup page) | Off | Delete all history each time the extension starts (reboot, login, or Shell restart). Takes effect at the next start; favorites kept. |
+| Delete Entries Older Than (History Cleanup page) | Never (0) | Delete history entries older than the chosen age, in hours or days (0–8760 hours), instead of keeping them until the limit evicts them. Shows how many entries are currently past the limit, with a “Clean Old Entries Now” button. |
+
+Preferences can be opened from the gear button (or `Ctrl+,`) in the
+picker popup, from the panel icon's right-click menu, or with
+`gnome-extensions prefs clipboard-picker`. The age limit can also be set
+directly:
+
+```bash
+gsettings set org.gnome.shell.extensions.clipboard-picker history-max-age-hours 168  # 7 days; 0 = never
+gsettings set org.gnome.shell.extensions.clipboard-picker clear-history-on-startup true
+```
 
 Rebind the shortcut (check GNOME Settings → Keyboard → Keyboard
 Shortcuts first for conflicts with `<Super>v`):

@@ -21,6 +21,19 @@
       <description>Maximum number of history entries kept. Oldest entries are evicted first, except entries whose text is also a favorite.</description>
     </key>
 
+    <key name="clear-history-on-startup" type="b">
+      <default>false</default>
+      <summary>Clear history on startup</summary>
+      <description>Delete all recorded clipboard history each time the extension starts, for example after a reboot, after logging back in, or after GNOME Shell restarts. Favorites are always kept. Turning this on does not delete anything immediately; it takes effect the next time the extension starts.</description>
+    </key>
+
+    <key name="history-max-age-hours" type="i">
+      <default>0</default>
+      <range min="0" max="8760"/>
+      <summary>Maximum history entry age (hours)</summary>
+      <description>Automatically delete history entries older than this many hours. 0 disables age-based cleanup (entries are kept until the history limit evicts them or history is cleared manually). Favorites are never deleted by age cleanup.</description>
+    </key>
+
     <key name="open-picker" type="as">
       <default>['&lt;Super&gt;v']</default>
       <summary>Open the clipboard picker</summary>

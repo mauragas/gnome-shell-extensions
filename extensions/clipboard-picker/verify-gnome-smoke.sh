@@ -243,6 +243,8 @@ verify_schema_keys() {
         enable-history \
         show-panel-icon \
         history-limit \
+        clear-history-on-startup \
+        history-max-age-hours \
         open-picker; do
         printf '%s\n' "$keys" | grep -Fx "$required_key" >/dev/null ||
             fail "Missing expected GSettings key: $required_key"
