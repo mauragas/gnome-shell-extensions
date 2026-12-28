@@ -10,8 +10,9 @@ import sys
 from pathlib import Path
 from typing import Callable, Sequence
 
-# Keep in sync with the fan percent in systemd/razer-cooling-pad.service.
-DEFAULT_FAN_PERCENT = 18
+# Keep in sync with DEFAULT_FAN_PERCENT in cooling-pad-hid.py and the fan
+# percent in systemd/razer-cooling-pad.service.
+DEFAULT_FAN_PERCENT = 20
 DEFAULT_RED_RGB = (255, 0, 0)
 HELPER_NAME = "cooling-pad-hid.py"
 JsonDict = dict[str, object]
