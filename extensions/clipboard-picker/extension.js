@@ -1,4 +1,5 @@
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 import Clutter from 'gi://Clutter';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
@@ -33,6 +34,7 @@ const PANEL_MENU_ALIGNMENT = 0.5;
 const CAPTURE_DEBOUNCE_MS = 75;
 const POLL_INTERVAL_MS = 1000;
 const SELF_COPY_WINDOW_US = 10_000_000; // 10s in GLib monotonic microseconds
+const FAILURE_NOTIFY_THROTTLE_US = 30_000_000; // 30s per failure kind
 const QUICK_MENU_ITEM_LIMIT = 5;
 
 // ── Extension class ──────────────────────────────────────────────────────────
@@ -42,6 +44,7 @@ export default class ClipboardPickerExtension extends Extension {
         this._captureSeq = 0;
         this._captureTimeout = null;
         this._pasteTimeout = null;
+        this._failureNotifyAt = {};
         this._pollTimeout = null;
         this._watcherTarget = null;
         this._watcherSignalId = null;
@@ -317,12 +320,38 @@ export default class ClipboardPickerExtension extends Extension {
     }
 
     // Attempt to paste the picked text into the previously focused window
-    // by synthesizing Ctrl+V, but only where the Shell exposes a safe API
-    // for it (Meta.VirtualKeyboard, mutter >= 47). Verified on Shell 46:
-    // Meta.VirtualKeyboard is undefined, and Clutter.VirtualInputDevice
-    // notify_keyval segfaults the nested Shell — so on 46 this quietly
-    // does nothing and the copy-on-pick + manual Ctrl+V flow applies.
+    // by synthesizing Ctrl+V. Paths, in order:
+    //  1. Meta.VirtualKeyboard where the Shell exposes it (mutter >= 47).
+    //  2. `xdotool key ctrl+v` subprocess on X11 sessions (GNOME 46 has no
+    //     safe in-process synthetic-paste API: Meta.VirtualKeyboard is
+    //     undefined there, and Clutter.VirtualInputDevice notify segfaults
+    //     the Shell — both verified in nested tests).
+    // If neither is available this quietly does nothing and the
+    // copy-on-pick + manual Ctrl+V flow applies.
     _trySyntheticPaste() {
+        return this._tryVirtualKeyboardPaste() || this._tryXdotoolPaste();
+    }
+
+    _tryXdotoolPaste() {
+        try {
+            const isWayland =
+                typeof Meta.is_wayland_compositor === 'function'
+                    ? Meta.is_wayland_compositor()
+                    : true; // assume Wayland (safer) when unknown
+            if (isWayland)
+                return false;
+            if (!GLib.find_program_in_path('xdotool'))
+                return false;
+            Gio.Subprocess.new(
+                ['xdotool', 'key', 'ctrl+v'], Gio.SubprocessFlags.NONE);
+            return true;
+        } catch (e) {
+            console.error(`[clipboard-picker] xdotool paste failed: ${e.message}`);
+            return false;
+        }
+    }
+
+    _tryVirtualKeyboardPaste() {
         const VirtualKeyboard = Meta.VirtualKeyboard;
         if (typeof VirtualKeyboard === 'undefined')
             return false;
@@ -356,10 +385,62 @@ export default class ClipboardPickerExtension extends Extension {
         }
     }
 
+    // Failure notification, modeled on razer-cooling-pad's alerts:
+    // problem as the title, diagnosis + remedy in the body, repeated
+    // failures rate-limited per kind instead of stacking notifications.
+    _notifyFailure(kind, title, body) {
+        try {
+            const nowUs = GLib.get_monotonic_time();
+            const lastUs = this._failureNotifyAt?.[kind] ?? 0;
+            if (nowUs - lastUs < FAILURE_NOTIFY_THROTTLE_US)
+                return;
+            this._failureNotifyAt[kind] = nowUs;
+            Main.notify(title, body);
+        } catch (e) {
+            console.error(`[clipboard-picker] failure notification failed: ${e.message}`);
+        }
+    }
+
+    _notifyPasteFailure() {
+        const isWayland =
+            typeof Meta.is_wayland_compositor === 'function'
+                ? Meta.is_wayland_compositor()
+                : true;
+        const hasVirtualKeyboard =
+            typeof Meta.VirtualKeyboard !== 'undefined';
+        const hasXdotool = GLib.find_program_in_path('xdotool') !== null;
+
+        let remedy;
+        if (!isWayland && !hasXdotool) {
+            remedy = 'Press Ctrl+V to paste it here. For automatic paste ' +
+                'on GNOME 46/X11, install xdotool ' +
+                '(sudo apt install xdotool), then reload the extension.';
+        } else if (isWayland && !hasVirtualKeyboard) {
+            remedy = 'Press Ctrl+V to paste it here. Automatic paste ' +
+                'needs mutter ≥ 47 virtual-keyboard support; upgrade ' +
+                'GNOME for it, or keep pasting with Ctrl+V.';
+        } else {
+            remedy = 'Press Ctrl+V to paste the selected text.';
+        }
+
+        this._notifyFailure(
+            'paste',
+            'Clipboard Picker — automatic paste failed',
+            `Text copied to clipboard. ${remedy}`);
+    }
+
     _copyFromPicker(text) {
         if (!this._settings)
             return;
         const copied = this._copyToClipboard(text);
+        if (!copied) {
+            this._notifyFailure(
+                'copy',
+                'Clipboard Picker — copy failed',
+                'Could not copy the selected text to the clipboard. ' +
+                'Select the item again; if it keeps failing, check ' +
+                '"journalctl --user -b | grep clipboard-picker".');
+        }
 
         // Picking counts as a fresh copy: move it to the top of history
         // (or add it) instead of duplicating, when history is enabled.
@@ -388,8 +469,9 @@ export default class ClipboardPickerExtension extends Extension {
             this._pasteTimeout = GLib.timeout_add(
                 GLib.PRIORITY_DEFAULT, 90, () => {
                     this._pasteTimeout = null;
-                    if (this._settings && !this._isScreenLocked())
-                        this._trySyntheticPaste();
+                    if (this._settings && !this._isScreenLocked() &&
+                        !this._trySyntheticPaste())
+                        this._notifyPasteFailure();
                     return GLib.SOURCE_REMOVE;
                 });
         }

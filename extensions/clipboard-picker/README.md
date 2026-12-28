@@ -38,9 +38,11 @@ The extension watches GNOME clipboard ownership changes (via
 `MetaSelection`, with `St.Clipboard` and polling fallbacks) and records
 plain-text copies. Selecting an item in the
 picker copies it back to the system clipboard and attempts a synthetic
-paste (`Ctrl+V`) where the Shell exposes a safe virtual-keyboard API
-(mutter ≥ 47). On GNOME 46 there is no safe synthetic-paste API for
-extensions, so paste manually with `Ctrl+V` there.
+paste (`Ctrl+V`): via the Shell virtual-keyboard API where available
+(mutter ≥ 47), or via `xdotool` on X11 sessions when installed (see
+Requirements). Otherwise paste manually with `Ctrl+V`. When copying or
+automatic pasting fails, a notification explains what happened and what
+to do (e.g. install `xdotool`, or paste with `Ctrl+V`).
 
 History and favorites live in a single JSON file at
 `~/.local/share/clipboard-picker/clipboard.json` (directory `0700`, file
@@ -161,3 +163,5 @@ the history wipe still need manual verification in a live session.
 
 - GNOME Shell 46, 47, or 48
 - Wayland or X11 (text clipboard only)
+- Optional: `xdotool` package — enables automatic paste after selecting
+  on GNOME 46/X11 sessions (without it, paste with `Ctrl+V` manually)
