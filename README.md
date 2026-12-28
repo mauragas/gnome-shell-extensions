@@ -33,6 +33,7 @@ One exception: `extensions/razer-cooling-pad/` is not a GNOME Shell extension. I
 | Folder Mirror | `folder-mirror` | 46–48 | `extensions/folder-mirror/` | Mirror local development folders with rsync/Unison from the top bar |
 | Monitor Layout Switcher | `monitor-layout-switcher` | 46–48 | `extensions/monitor-layout-switcher/` | Switch between saved multi-monitor layouts from the top bar |
 | Razer Keyboard RGB Control | `razer-keyboard-rgb-control` | 46–48 | `extensions/razer-keyboard-rgb-control/` | OpenRazer-powered RGB presets and per-key control for the Razer BlackWidow V3 Tenkeyless |
+| Clipboard Picker | `clipboard-picker` | 46–48 | `extensions/clipboard-picker/` | Save copied text, pin favorites, and pick from favorites/history with a custom shortcut popup |
 | Razer Cooling Pad | — (not a GNOME Shell extension) | — | `extensions/razer-cooling-pad/` | Standalone Python/`systemd` helper: fixed 18% fan and solid red lighting for the Razer Laptop Cooling Pad (`1532:0f43`) |
 
 Per-extension usage and troubleshooting notes live next to the source:
@@ -42,6 +43,7 @@ Per-extension usage and troubleshooting notes live next to the source:
 - [`extensions/folder-mirror/README.md`](extensions/folder-mirror/README.md)
 - [`extensions/monitor-layout-switcher/README.md`](extensions/monitor-layout-switcher/README.md)
 - [`extensions/razer-keyboard-rgb-control/README.md`](extensions/razer-keyboard-rgb-control/README.md)
+- [`extensions/clipboard-picker/README.md`](extensions/clipboard-picker/README.md)
 - [`extensions/razer-cooling-pad/README.md`](extensions/razer-cooling-pad/README.md)
 
 ## Install an extension
@@ -50,7 +52,8 @@ Install one extension from its directory — run the two lines below once,
 with the folder replaced by the extension you want (for example
 `extensions/hosts-ads-blocker`, `extensions/audio-device-switcher`,
 `extensions/folder-mirror`, `extensions/monitor-layout-switcher`,
-`extensions/razer-keyboard-rgb-control`, or `extensions/razer-cooling-pad`):
+`extensions/razer-keyboard-rgb-control`, `extensions/razer-cooling-pad`, or
+`extensions/clipboard-picker`):
 
 ```bash
 cd extensions/<extension-folder>  # e.g. extensions/hosts-ads-blocker

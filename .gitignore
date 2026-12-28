@@ -19,3 +19,4 @@ Thumbs.db
 
 # VS Code
 .vscode/.runtime-state/*
+.kilo/plans/*.md

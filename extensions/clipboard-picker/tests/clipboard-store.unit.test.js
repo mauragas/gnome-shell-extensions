@@ -1,0 +1,398 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+    MAX_ITEM_BYTES,
+    clampHistoryLimit,
+    emptyState,
+    deserialize,
+    serialize,
+    normalizeText,
+    shouldRecord,
+    addToHistory,
+    pinByText,
+    pinHistoryEntry,
+    unpinByText,
+    togglePinByText,
+    isFavorite,
+    removeEntry,
+    moveFavorite,
+    updateFavorite,
+    wipeHistory,
+    wipeFavorites,
+    favoritesFirst,
+    computeCursorPanelPosition,
+    computeAnchoredPanelPosition,
+    searchEntries,
+    entrySnippet,
+    entryTitle,
+} from '../lib/clipboard-store.js';
+
+function ids(prefix = 'id') {
+    let n = 0;
+    return () => `${prefix}-${++n}`;
+}
+
+test('clampHistoryLimit bounds values and falls back to the default', () => {
+    assert.equal(clampHistoryLimit(100), 100);
+    assert.equal(clampHistoryLimit(5), 10);
+    assert.equal(clampHistoryLimit(9999), 500);
+    assert.equal(clampHistoryLimit('nope'), 100);
+    assert.equal(clampHistoryLimit(undefined), 100);
+});
+
+test('normalizeText unifies line endings and rejects non-strings', () => {
+    assert.equal(normalizeText('a\r\nb\rc\n'), 'a\nb\nc\n');
+    assert.equal(normalizeText('  indented  '), '  indented  ');
+    assert.equal(normalizeText(null), '');
+    assert.equal(normalizeText(42), '');
+});
+
+test('shouldRecord applies empty, size, lock, sensitivity, and self-copy guards', () => {
+    assert.deepEqual(shouldRecord('hello'),
+        {ok: true, reason: null, text: 'hello'});
+    assert.equal(shouldRecord('').reason, 'empty');
+    assert.equal(shouldRecord('   \n ').reason, 'empty');
+    assert.equal(shouldRecord('x', {locked: true}).reason, 'locked');
+    assert.equal(shouldRecord('x', {sensitive: true}).reason, 'sensitive');
+    assert.equal(shouldRecord('x', {selfCopy: true}).reason, 'self-copy');
+    assert.equal(shouldRecord('x', {historyEnabled: false}).reason,
+        'history-disabled');
+    assert.equal(shouldRecord('x'.repeat(MAX_ITEM_BYTES + 1)).reason,
+        'too-large');
+    assert.equal(shouldRecord('same', {currentText: 'same'}).reason,
+        'duplicate');
+    assert.equal(shouldRecord('same', {currentText: 'other'}).ok, true);
+});
+
+test('addToHistory prepends new entries and dedupes by moving to top', () => {
+    const state = emptyState();
+    const opts = {now: 1000, idFactory: ids()};
+
+    const first = addToHistory(state, 'alpha', opts);
+    assert.equal(first.added, true);
+    addToHistory(state, 'beta', {...opts, now: 2000});
+    assert.deepEqual(state.history.map(e => e.text), ['beta', 'alpha']);
+
+    const again = addToHistory(state, 'alpha', {...opts, now: 3000});
+    assert.equal(again.added, true);
+    assert.equal(again.entry.id, first.entry.id);
+    assert.equal(state.history.length, 2);
+    assert.deepEqual(state.history.map(e => e.text), ['alpha', 'beta']);
+    assert.equal(state.history[0].createdAt, 3000);
+});
+
+test('addToHistory rejects guarded text without mutating state', () => {
+    const state = emptyState();
+    assert.equal(addToHistory(state, '').added, false);
+    assert.equal(addToHistory(state, 'x', {locked: true}).added, false);
+    assert.equal(addToHistory(state, 'y', {historyEnabled: false}).added, false);
+    assert.equal(state.history.length, 0);
+});
+
+test('history cap evicts the oldest non-favorite entry first', () => {
+    const state = emptyState();
+    const opts = {idFactory: ids(), historyLimit: 10};
+    for (let i = 0; i < 10; i++)
+        addToHistory(state, `item-${i}`, {...opts, now: i});
+    // history is newest-first: item-9 ... item-0. Pin the oldest.
+    pinByText(state, 'item-0', {...opts, now: 100});
+
+    addToHistory(state, 'item-10', {...opts, now: 11});
+    const texts = state.history.map(e => e.text);
+    assert.equal(texts.length, 10);
+    assert.equal(texts[0], 'item-10');
+    assert.ok(!texts.includes('item-1'), 'next-oldest non-favorite evicted');
+    assert.ok(texts.includes('item-0'), 'favorited entry spared');
+});
+
+test('pinByText and pinHistoryEntry create favorites at the front', () => {
+    const state = emptyState();
+    const opts = {idFactory: ids()};
+
+    addToHistory(state, 'from history', {...opts, now: 1});
+    const historyEntry = state.history[0];
+    const pinned = pinHistoryEntry(state, historyEntry.id, {...opts, now: 2});
+    assert.equal(pinned.pinned, true);
+    assert.equal(state.favorites.length, 1);
+    assert.equal(state.favorites[0].text, 'from history');
+    assert.equal(state.favorites[0].pinnedAt, 2);
+    assert.ok(isFavorite(state, 'from history'));
+
+    pinByText(state, 'manual favorite', {...opts, now: 3, label: 'My label'});
+    assert.deepEqual(state.favorites.map(e => e.text),
+        ['manual favorite', 'from history']);
+    assert.equal(state.favorites[0].label, 'My label');
+
+    // Re-pinning updates the label and moves to front without duplicating.
+    pinByText(state, 'from history', {...opts, now: 4, label: 'Now labeled'});
+    assert.equal(state.favorites.length, 2);
+    assert.equal(state.favorites[0].text, 'from history');
+    assert.equal(state.favorites[0].label, 'Now labeled');
+
+    assert.equal(pinHistoryEntry(state, 'missing-id', opts).pinned, false);
+    assert.equal(pinByText(state, '   ', opts).pinned, false);
+});
+
+test('unpinByText and togglePinByText round-trip', () => {
+    const state = emptyState();
+    const opts = {idFactory: ids(), now: 1};
+
+    assert.equal(togglePinByText(state, 'text', opts).pinned, true);
+    assert.ok(isFavorite(state, 'text'));
+    assert.equal(togglePinByText(state, 'text', opts).pinned, false);
+    assert.ok(!isFavorite(state, 'text'));
+
+    pinByText(state, 'text', opts);
+    assert.equal(unpinByText(state, 'text'), true);
+    assert.equal(unpinByText(state, 'text'), false);
+});
+
+test('removeEntry and moveFavorite operate on the requested list', () => {
+    const state = emptyState();
+    const opts = {idFactory: ids(), now: 1};
+    pinByText(state, 'one', opts);
+    pinByText(state, 'two', opts);
+    pinByText(state, 'three', opts);
+    addToHistory(state, 'hist', opts);
+
+    const favIds = state.favorites.map(e => e.id); // three, two, one
+    assert.equal(moveFavorite(state, favIds[2], -1), true);
+    assert.deepEqual(state.favorites.map(e => e.text),
+        ['three', 'one', 'two']);
+    assert.equal(moveFavorite(state, favIds[2], -1), true);
+    assert.deepEqual(state.favorites.map(e => e.text),
+        ['one', 'three', 'two']);
+    assert.equal(moveFavorite(state, favIds[2], -1), false,
+        'front entry cannot move up');
+    assert.equal(moveFavorite(state, 'missing', 1), false);
+
+    const historyId = state.history[0].id;
+    assert.equal(removeEntry(state, 'history', historyId), true);
+    assert.equal(state.history.length, 0);
+    assert.equal(state.favorites.length, 3, 'history delete spares favorites');
+    assert.equal(removeEntry(state, 'favorites', 'missing'), false);
+});
+
+test('updateFavorite edits label/text and rejects collisions', () => {
+    const state = emptyState();
+    const opts = {idFactory: ids(), now: 1};
+    pinByText(state, 'first', opts);
+    pinByText(state, 'second', opts);
+    const [second, first] = state.favorites;
+
+    assert.equal(updateFavorite(state, first.id, {label: 'First!'}), true);
+    assert.equal(first.label, 'First!');
+    assert.equal(updateFavorite(state, first.id, {text: 'edited'}), true);
+    assert.equal(first.text, 'edited');
+    assert.equal(updateFavorite(state, first.id, {text: 'second'}), false);
+    assert.equal(first.text, 'edited', 'colliding edit rejected wholesale');
+    assert.equal(
+        updateFavorite(state, first.id, {text: 'second', label: 'SNEAKY'}),
+        false);
+    assert.equal(first.label, 'First!',
+        'rejected edit must not partially apply the label either');
+    assert.equal(updateFavorite(state, first.id, {text: '  '}), false);
+    assert.equal(updateFavorite(state, 'missing', {label: 'x'}), false);
+    assert.equal(second.text, 'second');
+});
+
+test('wipeHistory leaves favorites; wipeFavorites leaves history', () => {
+    const state = emptyState();
+    const opts = {idFactory: ids(), now: 1};
+    addToHistory(state, 'hist', opts);
+    pinByText(state, 'fav', opts);
+
+    wipeHistory(state);
+    assert.equal(state.history.length, 0);
+    assert.equal(state.favorites.length, 1);
+
+    addToHistory(state, 'hist2', opts);
+    wipeFavorites(state);
+    assert.equal(state.favorites.length, 0);
+    assert.equal(state.history.length, 1);
+});
+
+test('favoritesFirst surfaces favorites on top, stably', () => {
+    const mk = text => ({id: text, text, label: '', createdAt: 0, pinnedAt: null});
+    const entries = [mk('newest'), mk('fav-b'), mk('middle'), mk('fav-a')];
+    const favorites = [mk('fav-a'), mk('fav-b')];
+
+    assert.deepEqual(
+        favoritesFirst(entries, favorites).map(e => e.text),
+        ['fav-b', 'fav-a', 'newest', 'middle'],
+        'favorites keep their relative order and come first');
+    assert.deepEqual(favoritesFirst(entries, []).map(e => e.text),
+        entries.map(e => e.text), 'no favorites: order unchanged');
+    assert.deepEqual(favoritesFirst([], favorites), []);
+    assert.deepEqual(favoritesFirst(null, null), []);
+    assert.deepEqual(favoritesFirst(entries, null).map(e => e.text),
+        entries.map(e => e.text), 'null favorites tolerated');
+});
+
+test('computeCursorPanelPosition places panel below-right of the cursor', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const pos = computeCursorPanelPosition({
+        pointer: {x: 100, y: 100}, monitor, panelWidth: 600, panelHeight: 500,
+    });
+    assert.deepEqual(pos, {x: 116, y: 116});
+});
+
+test('computeCursorPanelPosition flips at right and bottom edges', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const size = {monitor, panelWidth: 600, panelHeight: 500};
+
+    // Right edge: 1800 + 16 + 600 would overflow; flip to the left side.
+    assert.deepEqual(
+        computeCursorPanelPosition({pointer: {x: 1800, y: 100}, ...size}),
+        {x: 1184, y: 116});
+    // Bottom edge: flip above the cursor.
+    assert.deepEqual(
+        computeCursorPanelPosition({pointer: {x: 100, y: 1000}, ...size}),
+        {x: 116, y: 484});
+    // Bottom-right corner: flip both axes.
+    assert.deepEqual(
+        computeCursorPanelPosition({pointer: {x: 1900, y: 1070}, ...size}),
+        {x: 1284, y: 554});
+});
+
+test('computeCursorPanelPosition clamps to monitor insets', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const size = {monitor, panelWidth: 600, panelHeight: 500};
+
+    // Pointer in the top-left corner still respects the 12px inset via
+    // the offset-preferred position (16 >= 12, so no clamping needed).
+    assert.deepEqual(
+        computeCursorPanelPosition({pointer: {x: 0, y: 0}, ...size}),
+        {x: 16, y: 16});
+    // Custom offset 0 at the very corner clamps up to the inset.
+    assert.deepEqual(
+        computeCursorPanelPosition({
+            pointer: {x: 0, y: 0}, ...size, offset: 0,
+        }),
+        {x: 12, y: 12});
+});
+
+test('computeCursorPanelPosition respects non-zero monitor origin', () => {
+    const monitor = {x: 1920, y: 0, width: 1920, height: 1080};
+    const pos = computeCursorPanelPosition({
+        pointer: {x: 2000, y: 100},
+        monitor, panelWidth: 600, panelHeight: 500,
+    });
+    assert.deepEqual(pos, {x: 2016, y: 116});
+});
+
+test('computeCursorPanelPosition handles a panel larger than the monitor', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const pos = computeCursorPanelPosition({
+        pointer: {x: 960, y: 540},
+        monitor, panelWidth: 3000, panelHeight: 2000,
+    });
+    assert.deepEqual(pos, {x: 12, y: 12},
+        'oversized panel pins to the monitor inset origin');
+});
+
+test('computeAnchoredPanelPosition centers horizontally under the anchor', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const pos = computeAnchoredPanelPosition({
+        anchorCenterX: 960, anchorBottomY: 32,
+        monitor, panelWidth: 600, panelHeight: 500,
+    });
+    // Centered on 960 → x = 960 - 300; just below the anchor.
+    assert.deepEqual(pos, {x: 660, y: 40});
+});
+
+test('computeAnchoredPanelPosition clamps at monitor edges', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const size = {monitor, panelWidth: 600, panelHeight: 500};
+
+    // Anchor at the far left: centering would go negative → clamp to inset.
+    assert.deepEqual(
+        computeAnchoredPanelPosition({
+            anchorCenterX: 40, anchorBottomY: 32, ...size,
+        }),
+        {x: 12, y: 40});
+    // Anchor at the far right → clamp to the right inset.
+    assert.deepEqual(
+        computeAnchoredPanelPosition({
+            anchorCenterX: 1900, anchorBottomY: 32, ...size,
+        }),
+        {x: 1308, y: 40});
+});
+
+test('computeAnchoredPanelPosition flips above when there is no room below', () => {
+    const monitor = {x: 1920, y: 0, width: 1920, height: 1080};
+    const pos = computeAnchoredPanelPosition({
+        anchorCenterX: 2900, anchorBottomY: 1040,
+        monitor, panelWidth: 600, panelHeight: 500,
+    });
+    // Below would overflow the 1080-high monitor → above the anchor.
+    assert.deepEqual(pos, {x: 2600, y: 532});
+});
+
+test('searchEntries matches label and text case-insensitively', () => {
+    const entries = [
+        {id: '1', text: 'Hello World', label: '', createdAt: 0, pinnedAt: null},
+        {id: '2', text: 'some code', label: 'Greeting', createdAt: 0, pinnedAt: null},
+        {id: '3', text: 'other', label: '', createdAt: 0, pinnedAt: null},
+    ];
+    assert.deepEqual(searchEntries(entries, 'hello').map(e => e.id), ['1']);
+    assert.deepEqual(searchEntries(entries, 'GREETING').map(e => e.id), ['2']);
+    assert.equal(searchEntries(entries, '').length, 3);
+    assert.equal(searchEntries(entries, '  ').length, 3);
+    assert.deepEqual(searchEntries(entries, 'nope'), []);
+    assert.deepEqual(searchEntries(null, 'x'), []);
+});
+
+test('serialize/deserialize round-trips and tolerates corruption', () => {
+    const state = emptyState();
+    const opts = {idFactory: ids(), now: 42};
+    addToHistory(state, 'multi\nline\ttext', opts);
+    pinByText(state, 'pinned', {...opts, label: 'Pin'});
+
+    const roundTripped = deserialize(serialize(state));
+    assert.deepEqual(roundTripped, state);
+
+    assert.deepEqual(deserialize(''), emptyState());
+    assert.deepEqual(deserialize('not json {'), emptyState());
+    assert.deepEqual(deserialize('null'), emptyState());
+    assert.deepEqual(deserialize('[]'), emptyState());
+    assert.deepEqual(deserialize(undefined), emptyState());
+    assert.deepEqual(deserialize(serialize(null)), emptyState());
+});
+
+test('deserialize drops malformed and duplicate entries', () => {
+    const raw = JSON.stringify({
+        version: 1,
+        favorites: [
+            {id: 'a', text: 'keep', label: 'L', createdAt: 5, pinnedAt: 6},
+            {id: 'b', text: 'keep'},
+            {id: 'c', text: 42},
+            null,
+            {id: 'd', text: '   '},
+        ],
+        history: 'not-an-array',
+    });
+    const state = deserialize(raw);
+    assert.equal(state.favorites.length, 1);
+    assert.equal(state.favorites[0].text, 'keep');
+    assert.equal(state.favorites[0].label, 'L');
+    assert.equal(state.favorites[0].pinnedAt, 6);
+    assert.deepEqual(state.history, []);
+});
+
+test('entrySnippet collapses whitespace and truncates', () => {
+    assert.equal(entrySnippet('  hello\n  world  '), 'hello world');
+    assert.equal(entrySnippet('one\ntwo\nthree'), 'one two');
+    assert.equal(entrySnippet('one\ntwo\nthree', {maxLines: 3}), 'one two three');
+    const long = entrySnippet('x'.repeat(500));
+    assert.ok(long.length <= 180);
+    assert.ok(long.endsWith('…'));
+    assert.equal(entrySnippet(''), '');
+});
+
+test('entryTitle prefers the label, then a one-line snippet', () => {
+    assert.equal(entryTitle({text: 'body', label: 'Title'}), 'Title');
+    assert.equal(entryTitle({text: 'body\nmore', label: '  '}), 'body');
+    assert.equal(entryTitle({text: '', label: ''}), '(empty)');
+});
