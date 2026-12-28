@@ -11,7 +11,7 @@ This folder lives in this repository at `extensions/razer-cooling-pad/`:
 
 It provides two actions:
 
-- `apply` — store the default profile, set fan speed to `18%`, and keep RGB lighting solid red when the pad appears later or reconnects
+- `apply` — store the default profile, set fan speed to `20%`, and set RGB lighting to the fan-off red; while the daemon runs it switches the lighting to bright green whenever the fan is actually running (see "Off / overheating alerts")
 - `shutdown` — stop the active profile daemon, release fan control, switch the LEDs off, and return the pad to normal mode when it is still connected
 
 The included installer copies the wrapper plus the helper into `~/.local/lib/razer-cooling-pad/` and installs a persistent user `systemd` service so the profile daemon runs for the full user session and releases control automatically when the service stops.
@@ -34,9 +34,10 @@ The included installer copies the wrapper plus the helper into `~/.local/lib/raz
 The profile daemon also watches whether the pad is actually cooling:
 
 - **Off** means USB absent, or USB present with an actual fan value of 0 RPM (read back over the control interface) while the daemon is commanding the fan. USB present with unknown actual fan value (e.g. hidraw control interface not writable) is not treated as off.
-- After boot/login, and again on every later on→off transition, there is a **20s grace period**. If the pad is on by then, no notification is sent. If it is still off, exactly **one** notification is sent, including a snapshot of current temperatures when sensors are readable.
+- After boot/login, and again on every later on→off transition, there is a **20s grace period**. If the pad is on by then, no notification is sent. If it is still off, exactly **one** notification is sent, including a snapshot of current temperatures when sensors are readable. That initial notification is persistent (it stays until dismissed), since at boot you may not be at the screen when it first appears; if the desktop notification service is not up yet when the daemon first tries, the send is retried every poll until it gets through.
 - While the pad stays off, temperatures are polled every 5s. When any component reaches its threshold, a critical notification listing the offending temperatures is sent and repeated at most every **60s**, replacing the previous notification instead of stacking new ones.
 - Turning the pad back on stops the alerts silently (no confirmation notification) and resets the episode, so the next off period gets a fresh grace period and initial notification.
+- The LED color mirrors the cooling state whenever the pad is present: **red while the fan is off, bright green `(0, 255, 0)` while it is running**, updated within one poll of a transition (only on change; write failures are logged and retried next poll). This overrides the static color from `apply` while the daemon runs — if you recolor the pad manually, the watcher will change it back to the state color.
 
 | Component | Threshold |
 | --- | --- |
@@ -46,7 +47,16 @@ The profile daemon also watches whether the pad is actually cooling:
 
 Temperatures are read unprivileged from `hwmon` sysfs by driver name — CPU: `k10temp`, `coretemp`, `zenpower`; GPU: `amdgpu`, `nouveau`; SSD: `nvme` — with an `nvidia-smi` fallback when no GPU hwmon sensor exists. Notifications are sent with `notify-send` and need an active desktop session; if they cannot be shown, the daemon logs to the journal and keeps running. If no sensors are readable, the initial "pad is off" notification still fires, but no overheating repeats can trigger.
 
-All tunables (`OFF_GRACE_SECONDS`, `WATCH_POLL_SECONDS`, `OVERHEAT_REPEAT_SECONDS`, `CPU_TEMP_THRESHOLD_C`, `GPU_TEMP_THRESHOLD_C`, `SSD_TEMP_THRESHOLD_C`) are constants at the top of `cooling-pad-hid.py`.
+All tunables (`OFF_GRACE_SECONDS`, `WATCH_POLL_SECONDS`, `OVERHEAT_REPEAT_SECONDS`, `CPU_TEMP_THRESHOLD_C`, `GPU_TEMP_THRESHOLD_C`, `SSD_TEMP_THRESHOLD_C`, boost constants below) are constants at the top of `cooling-pad-hid.py`.
+
+### Thermal fan boost
+
+The daemon runs the fan at **20%** by default and raises it to **30%** under sustained heat:
+
+- Boost when any component stays at/above its boost threshold — CPU 75°C, GPU 75°C, SSD 65°C — for **120s** of consecutive polls.
+- Return to 20% after temperatures stay below those thresholds for **120s**.
+- The default is restored whenever the daemon starts (boot/login/reconnect) and whenever the pad disappears: boost state and sustained-heat windows reset, so a boost is never carried over from a previous session or unplug.
+- While the daemon runs it owns the fan percent (the keepalive applies the current desired percent and the actual fan value is read back every poll): a manual `set-fan-percent` is normalized back to 20%/30% by the next poll. If no temperature sensors are readable, the fan simply stays at 20%.
 
 ## Protocol findings: the physical fan gear gate
 
@@ -79,7 +89,7 @@ Cooling-mode records (`0x10`/`0x90`) are per-owner preset storage: owner `0` is 
 
 - The physical fan button sets a **firmware-internal gear state** that is not reflected in either mode record: with the gear off, both records can read Off/preset values while the effective target (`0x81`) is `0`; pressing the button to fan-on changes *only* the `0x81` target. Mode records are identical in the on and off states.
 - While the gear is off, **no host command starts the fan**. Verified live on this unit: every documented sequence was tried with the gear off — Synapse and firmware presets (Low/Mid/High), smart modes, control-transaction and hidapi-framed speed sets at several RPM values, preset+speed combinations, lighting writes interleaved, and device-mode Normal→Driver cycles, including with the daemon stopped so nothing competed. All commands were acknowledged and records persisted, but the effective target stayed `0` and the fan stayed stopped. Mode sets do produce LED feedback flashes (e.g. green/white gear indication) — that is acknowledgement, not fan enablement. Lighting (class `0x0F`) is host-driven independently, which is why RGB responds while the fan does not.
-- While the gear is on, host speed writes apply immediately (the `0x81` target follows the commanded curve), which is what the daemon's 18% keepalive relies on.
+- While the gear is on, host speed writes apply immediately (the `0x81` target follows the commanded curve), which is what the daemon's 20% keepalive relies on.
 - There is **no tachometer**: the hidapi feature-report readback used by `probe`/`fan-status` echoes the last curve written, RPM included, regardless of physical state. Only the control-interface `0x81` read (`thermal-status`, and the alert watcher) reports the effective target, `0` when the gear is off. Other GET IDs in class `0x0D` are unsupported on this firmware, and the HID descriptors expose no fan/button output item (interface 0 is a 90-byte vendor feature report only; interface 1 is input-only). Button presses also produced no input reports in Driver mode during testing.
 - Practical consequence: when the pad is powered and lit but the fan is off, the only remedy is pressing the physical Fan speed button (or Power). That is exactly the case the off/overheating notifications above exist for.
 
@@ -200,7 +210,8 @@ Run the command from this directory (`extensions/razer-cooling-pad/`).
 
 ## Default profile
 
-The default profile is fan `18%` with solid red (`255 0 0`) lighting. It is defined in two places that must be kept in sync:
+The default profile is fan `20%` (boosted to `30%` under sustained heat, see "Thermal fan boost") with red (`255 0 0`) lighting while the fan is off; the daemon switches the lighting to bright green `(0, 255, 0)` while the fan is running (constants `PAD_OFF_RGB` / `PAD_ON_RGB` in `cooling-pad-hid.py`). The default percent is defined in three places that must be kept in sync:
 
 - `DEFAULT_FAN_PERCENT` / `DEFAULT_RED_RGB` in `razer_cooling_pad.py` (used by manual `apply`)
-- the `profile-daemon 18 255 0 0` arguments in `systemd/razer-cooling-pad.service` (used at login)
+- `DEFAULT_FAN_PERCENT` in `cooling-pad-hid.py` (daemon start/boost state)
+- the `profile-daemon 20 255 0 0` arguments in `systemd/razer-cooling-pad.service` (used at login)

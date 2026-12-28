@@ -67,14 +67,27 @@ OVERHEAT_REPEAT_SECONDS = 60
 CPU_TEMP_THRESHOLD_C = 80
 GPU_TEMP_THRESHOLD_C = 80
 SSD_TEMP_THRESHOLD_C = 70
+# Keep DEFAULT_FAN_PERCENT in sync with razer_cooling_pad.py and the fan
+# percent in systemd/razer-cooling-pad.service.
+DEFAULT_FAN_PERCENT = 20
+BOOST_FAN_PERCENT = 30
+BOOST_CPU_TEMP_THRESHOLD_C = 75
+BOOST_GPU_TEMP_THRESHOLD_C = 75
+BOOST_SSD_TEMP_THRESHOLD_C = 65
+BOOST_SUSTAINED_SECONDS = 120
+COOL_SUSTAINED_SECONDS = 120
 CPU_HWMON_DRIVERS = {"k10temp", "coretemp", "zenpower"}
 GPU_HWMON_DRIVERS = {"amdgpu", "nouveau"}
 SSD_HWMON_DRIVERS = {"nvme"}
 HWMON_TEMP_INPUT_PATTERN = re.compile(r"^temp(\d+)_input$")
 NVME_DEVICE_PATTERN = re.compile(r"(nvme\d+)")
 NOTIFY_APP_NAME = "Razer Cooling Pad"
-INITIAL_NOTIFICATION_EXPIRE_MS = 30_000
+# 0 = persistent: the boot-time "pad is off" reminder stays until dismissed,
+# since the user may not be at the screen when it first appears.
+INITIAL_NOTIFICATION_EXPIRE_MS = 0
 OVERHEAT_NOTIFICATION_EXPIRE_MS = 120_000
+PAD_OFF_RGB = (255, 0, 0)
+PAD_ON_RGB = (0, 255, 0)
 
 
 class RazerProtocolError(RuntimeError):
@@ -154,7 +167,7 @@ def fan_keepalive_state_path() -> Path:
 
 def write_json_file(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(path.suffix + ".tmp")
+    temp_path = path.with_name(f"{path.name}.tmp{os.getpid()}")
     temp_path.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(temp_path, path)
 
@@ -706,6 +719,15 @@ class PadWatchState:
     notification_id: int | None = None
     last_check_at: float | None = None
     no_sensors_logged: bool = False
+    # Last LED color successfully applied by the watcher; intentionally not
+    # cleared by reset(), which only ends the notification episode.
+    applied_color: tuple[int, int, int] | None = None
+    last_device_identity: str | None = None
+    # Thermal fan boost; intentionally not cleared by reset() either.
+    fan_percent: int = DEFAULT_FAN_PERCENT
+    boosted: bool = False
+    high_since: float | None = None
+    low_since: float | None = None
 
     def reset(self) -> None:
         self.off_since = None
@@ -713,6 +735,11 @@ class PadWatchState:
         self.last_overheat_at = None
         self.notification_id = None
         self.no_sensors_logged = False
+
+    def reset_fan_boost(self) -> None:
+        self.boosted = False
+        self.high_since = None
+        self.low_since = None
 
 
 def _watch_log(message: str) -> None:
@@ -903,6 +930,57 @@ def reading_exceeds_threshold(reading: ThermalReading) -> bool:
     return threshold is not None and reading.celsius >= threshold
 
 
+def boost_threshold_for(kind: str) -> float | None:
+    return {
+        "cpu": BOOST_CPU_TEMP_THRESHOLD_C,
+        "gpu": BOOST_GPU_TEMP_THRESHOLD_C,
+        "ssd": BOOST_SSD_TEMP_THRESHOLD_C,
+    }.get(kind)
+
+
+def reading_exceeds_boost_threshold(reading: ThermalReading) -> bool:
+    threshold = boost_threshold_for(reading.kind)
+    return threshold is not None and reading.celsius >= threshold
+
+
+def evaluate_fan_boost(
+    state: PadWatchState,
+    *,
+    now: float,
+    readings: Sequence[ThermalReading],
+) -> int:
+    """Return the desired fan percent for the current sustained temperatures.
+
+    Boosts to BOOST_FAN_PERCENT only after every poll for
+    BOOST_SUSTAINED_SECONDS was at/above a boost threshold, and returns to
+    DEFAULT_FAN_PERCENT only after COOL_SUSTAINED_SECONDS below them. The
+    caller applies the returned percent; state.fan_percent tracks what was
+    last successfully applied.
+    """
+    over = any(reading_exceeds_boost_threshold(reading) for reading in readings)
+
+    if over:
+        state.low_since = None
+        if state.high_since is None:
+            state.high_since = now
+        elif not state.boosted and now - state.high_since >= BOOST_SUSTAINED_SECONDS:
+            state.boosted = True
+    else:
+        state.high_since = None
+        if state.boosted:
+            if state.low_since is None:
+                state.low_since = now
+            elif now - state.low_since >= COOL_SUSTAINED_SECONDS:
+                state.boosted = False
+                state.low_since = None
+
+    return BOOST_FAN_PERCENT if state.boosted else DEFAULT_FAN_PERCENT
+
+
+def _write_keepalive_percent(percent: int) -> None:
+    write_keepalive_state(percent)
+
+
 def _reading_display_name(reading: ThermalReading) -> str:
     if reading.kind == "cpu":
         return "CPU"
@@ -1008,6 +1086,43 @@ def evaluate_pad_watch(
     return state
 
 
+def _write_watch_color(red: int, green: int, blue: int) -> None:
+    result = write_static_color(red, green, blue)
+    if result.get("ok") is not True:
+        raise RazerProtocolError(str(result.get("error") or "LED update failed."))
+
+
+def apply_watch_color(
+    state: PadWatchState,
+    info: dict[str, object],
+    *,
+    off: bool,
+    color_writer: Callable[[int, int, int], object] = _write_watch_color,
+) -> None:
+    if info.get("present") is not True:
+        state.applied_color = None
+        return
+
+    # A replug/reconnect makes the keepalive rewrite the state-file color;
+    # force a rewrite of the watcher color for the new device identity.
+    identity = get_keepalive_device_identity(info)
+    if identity is not None and state.last_device_identity not in (None, identity):
+        state.applied_color = None
+    if identity is not None:
+        state.last_device_identity = identity
+
+    desired = PAD_OFF_RGB if off else PAD_ON_RGB
+    if state.applied_color == desired:
+        return
+
+    try:
+        color_writer(*desired)
+    except (OSError, RazerProtocolError, ValueError) as exc:
+        _watch_log(f"LED color update failed: {exc}")
+        return
+    state.applied_color = desired
+
+
 def run_pad_watch_tick(
     state: PadWatchState,
     info: dict[str, object],
@@ -1016,6 +1131,9 @@ def run_pad_watch_tick(
     fan_status_reader: Callable[[dict[str, object]], dict[str, object]] = read_actual_fan_status,
     readings_reader: Callable[[], list[ThermalReading]] = read_temperatures,
     notifier: Notifier = send_notification,
+    color_writer: Callable[[int, int, int], object] = _write_watch_color,
+    percent_writer: Callable[[int], object] = _write_keepalive_percent,
+    state_reader: Callable[[], dict[str, object] | None] = read_keepalive_state,
 ) -> PadWatchState:
     current = time.monotonic() if now is None else now
     if (
@@ -1025,9 +1143,41 @@ def run_pad_watch_tick(
         return state
     state.last_check_at = current
 
-    fan_status = fan_status_reader(info) if info.get("present") is True else {}
+    present = info.get("present") is True
+    fan_status = fan_status_reader(info) if present else {}
     off = is_pad_off(info, fan_status)
-    readings = readings_reader() if off else []
+    apply_watch_color(state, info, off=off, color_writer=color_writer)
+
+    # Temperatures are pad-independent: needed for the off notification
+    # snapshot even while the pad is unplugged, and for boost while present.
+    readings = readings_reader()
+    if present:
+        desired_percent = evaluate_fan_boost(state, now=current, readings=readings)
+    else:
+        # Reconnect starts from the default profile with fresh sustained
+        # windows, matching daemon start after boot/login.
+        state.reset_fan_boost()
+        desired_percent = DEFAULT_FAN_PERCENT
+
+    # Compare against the keepalive state file (the percent the loop actually
+    # applies), not just internal tracking, so manual out-of-band changes are
+    # normalized back to the desired percent on this poll.
+    file_state = state_reader()
+    file_percent = (
+        clamp_percent(file_state.get("percent", desired_percent))
+        if isinstance(file_state, dict)
+        else desired_percent
+    )
+    if desired_percent != file_percent:
+        try:
+            percent_writer(desired_percent)
+        except OSError as exc:
+            _watch_log(f"fan percent update failed: {exc}")
+        else:
+            state.fan_percent = desired_percent
+    else:
+        state.fan_percent = desired_percent
+
     return evaluate_pad_watch(state, now=current, off=off, readings=readings, notifier=notifier)
 
 
