@@ -73,7 +73,9 @@ SSD_HWMON_DRIVERS = {"nvme"}
 HWMON_TEMP_INPUT_PATTERN = re.compile(r"^temp(\d+)_input$")
 NVME_DEVICE_PATTERN = re.compile(r"(nvme\d+)")
 NOTIFY_APP_NAME = "Razer Cooling Pad"
-INITIAL_NOTIFICATION_EXPIRE_MS = 30_000
+# 0 = persistent: the boot-time "pad is off" reminder stays until dismissed,
+# since the user may not be at the screen when it first appears.
+INITIAL_NOTIFICATION_EXPIRE_MS = 0
 OVERHEAT_NOTIFICATION_EXPIRE_MS = 120_000
 
 

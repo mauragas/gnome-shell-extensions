@@ -34,7 +34,7 @@ The included installer copies the wrapper plus the helper into `~/.local/lib/raz
 The profile daemon also watches whether the pad is actually cooling:
 
 - **Off** means USB absent, or USB present with an actual fan value of 0 RPM (read back over the control interface) while the daemon is commanding the fan. USB present with unknown actual fan value (e.g. hidraw control interface not writable) is not treated as off.
-- After boot/login, and again on every later on→off transition, there is a **20s grace period**. If the pad is on by then, no notification is sent. If it is still off, exactly **one** notification is sent, including a snapshot of current temperatures when sensors are readable.
+- After boot/login, and again on every later on→off transition, there is a **20s grace period**. If the pad is on by then, no notification is sent. If it is still off, exactly **one** notification is sent, including a snapshot of current temperatures when sensors are readable. That initial notification is persistent (it stays until dismissed), since at boot you may not be at the screen when it first appears; if the desktop notification service is not up yet when the daemon first tries, the send is retried every poll until it gets through.
 - While the pad stays off, temperatures are polled every 5s. When any component reaches its threshold, a critical notification listing the offending temperatures is sent and repeated at most every **60s**, replacing the previous notification instead of stacking new ones.
 - Turning the pad back on stops the alerts silently (no confirmation notification) and resets the episode, so the next off period gets a fresh grace period and initial notification.
 

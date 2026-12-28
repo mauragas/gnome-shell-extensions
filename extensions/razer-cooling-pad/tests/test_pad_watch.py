@@ -284,9 +284,11 @@ class PadWatchStateMachineTests(unittest.TestCase):
 
         cooling_pad_hid.evaluate_pad_watch(state, now=120.0, off=True, readings=LOW_READINGS, notifier=notifier)
         self.assertEqual(len(notifier.calls), 1)
-        title, body, urgency, _expire, replace_id = notifier.calls[0]
+        title, body, urgency, expire, replace_id = notifier.calls[0]
         self.assertEqual(title, "Cooling pad is off")
         self.assertEqual(urgency, "normal")
+        self.assertEqual(expire, cooling_pad_hid.INITIAL_NOTIFICATION_EXPIRE_MS)
+        self.assertEqual(expire, 0)
         self.assertIsNone(replace_id)
         self.assertIn("CPU 50°C", body)
         self.assertIn("nvme0 35°C", body)
