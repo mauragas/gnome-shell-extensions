@@ -27,6 +27,7 @@ import {
 //   onPick(entry, tab)
 //   onTogglePin(entry, tab) -> state | void
 //   onDelete(entry, tab)    -> state | void
+//   onOpenPreferences()       (gear button / Ctrl+,)
 //   onClose(tab)
 
 const PANEL_WIDTH = 600;
@@ -36,7 +37,7 @@ const CURSOR_OFFSET = 16;
 const PANEL_ANCHOR_OFFSET = 8;
 const EDGE_MARGIN = 12;
 const HINT_TEXT = '↑↓ navigate • Enter select • Tab Favorites/History • ' +
-    'Ctrl+P pin • Del delete • Esc close';
+    'Ctrl+P pin • Del delete • Ctrl+, settings • Esc close';
 const CONFIRM_DELETE_TEXT = 'Delete this favorite? Press Del again to confirm.';
 const EMPTY_FAVORITES_TEXT = 'No favorites yet.\n' +
     'Press Ctrl+P on a history item, or add one in Preferences.';
@@ -385,12 +386,42 @@ export class ClipboardPicker {
         else
             overlay.add_child(panel);
 
+        const header = new St.BoxLayout({
+            style_class: 'cp-header',
+            x_expand: true,
+        });
+        panel.add_child(header);
+
         const title = new St.Label({
             text: 'Clipboard Picker',
             style_class: 'cp-title',
             x_align: Clutter.ActorAlign.CENTER,
+            x_expand: true,
         });
-        panel.add_child(title);
+        header.add_child(title);
+
+        // Gear button: closes the picker and opens Preferences (same
+        // action as Ctrl+, and as "Preferences…" in the panel menu).
+        const settingsBtn = new St.Button({
+            style_class: 'cp-row-btn cp-settings-btn',
+            can_focus: false,
+            y_align: Clutter.ActorAlign.CENTER,
+            child: new St.Icon({
+                icon_name: 'preferences-system-symbolic',
+                icon_size: 16,
+            }),
+        });
+        try {
+            settingsBtn.set_tooltip_text?.('Settings');
+        } catch {
+            // Tooltip API unavailable on this Shell version; the gear
+            // icon and the Ctrl+, hint still communicate the action.
+        }
+        settingsBtn.connect('button-press-event', () => {
+            this._openPreferences();
+            return Clutter.EVENT_STOP;
+        });
+        header.add_child(settingsBtn);
 
         const entry = new St.Entry({
             style_class: 'cp-search',
@@ -530,6 +561,17 @@ export class ClipboardPicker {
         }
     }
 
+    _openPreferences() {
+        if (this._closed)
+            return;
+        this.close();
+        try {
+            this._callbacks.onOpenPreferences?.();
+        } catch (e) {
+            console.error(`[clipboard-picker] onOpenPreferences failed: ${e.message}`);
+        }
+    }
+
     _togglePin(entry = this._selectedEntry()) {
         if (this._closed || !entry)
             return;
@@ -624,6 +666,10 @@ export class ClipboardPicker {
         }
         if (ctrl && keysym === Clutter.KEY_p) {
             this._togglePin();
+            return Clutter.EVENT_STOP;
+        }
+        if (ctrl && keysym === Clutter.KEY_comma) {
+            this._openPreferences();
             return Clutter.EVENT_STOP;
         }
         if (keysym === Clutter.KEY_Delete) {

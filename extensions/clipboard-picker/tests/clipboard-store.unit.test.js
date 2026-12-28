@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 
 import {
     MAX_ITEM_BYTES,
+    MAX_HISTORY_MAX_AGE_HOURS,
+    MS_PER_HOUR,
+    applyHistoryCleanup,
     clampHistoryLimit,
+    clampHistoryMaxAgeHours,
+    countExpiredHistory,
+    describeHistoryMaxAge,
+    pruneExpiredHistory,
     emptyState,
     deserialize,
     serialize,
@@ -39,6 +46,85 @@ test('clampHistoryLimit bounds values and falls back to the default', () => {
     assert.equal(clampHistoryLimit(9999), 500);
     assert.equal(clampHistoryLimit('nope'), 100);
     assert.equal(clampHistoryLimit(undefined), 100);
+});
+
+test('clampHistoryMaxAgeHours bounds values and falls back to disabled', () => {
+    assert.equal(clampHistoryMaxAgeHours(0), 0);
+    assert.equal(clampHistoryMaxAgeHours(6), 6);
+    assert.equal(clampHistoryMaxAgeHours(24), 24);
+    assert.equal(clampHistoryMaxAgeHours(-5), 0);
+    assert.equal(clampHistoryMaxAgeHours(999999), MAX_HISTORY_MAX_AGE_HOURS);
+    assert.equal(clampHistoryMaxAgeHours(1.9), 1);
+    assert.equal(clampHistoryMaxAgeHours('nope'), 0);
+    assert.equal(clampHistoryMaxAgeHours(undefined), 0);
+});
+
+test('describeHistoryMaxAge renders hours and days', () => {
+    assert.equal(describeHistoryMaxAge(0), 'Never');
+    assert.equal(describeHistoryMaxAge(1), '1 hour');
+    assert.equal(describeHistoryMaxAge(6), '6 hours');
+    assert.equal(describeHistoryMaxAge(23), '23 hours');
+    assert.equal(describeHistoryMaxAge(24), '1 day');
+    assert.equal(describeHistoryMaxAge(48), '2 days');
+    assert.equal(describeHistoryMaxAge(30 * 24), '30 days');
+    assert.equal(describeHistoryMaxAge(25), '25 hours');
+    assert.equal(describeHistoryMaxAge('nope'), 'Never');
+});
+
+test('pruneExpiredHistory removes entries older than the max age only', () => {
+    const state = emptyState();
+    const opts = {idFactory: ids()};
+    const now = 100 * MS_PER_HOUR;
+    addToHistory(state, 'old', {...opts, now: now - 8 * MS_PER_HOUR});
+    addToHistory(state, 'edge', {...opts, now: now - 7 * MS_PER_HOUR});
+    addToHistory(state, 'fresh', {...opts, now: now - 1 * MS_PER_HOUR});
+    pinByText(state, 'old', {...opts, now});
+
+    // 0 = disabled: nothing is removed, however old.
+    assert.equal(pruneExpiredHistory(state, {now, maxAgeHours: 0}), 0);
+    assert.equal(state.history.length, 3);
+
+    // Exactly at the limit is not "older than" the limit: kept.
+    assert.equal(countExpiredHistory(state, {now, maxAgeHours: 7}), 1);
+    assert.equal(state.history.length, 3, 'counting does not mutate');
+    assert.equal(pruneExpiredHistory(state, {now, maxAgeHours: 7}), 1);
+    assert.deepEqual(state.history.map(e => e.text).sort(),
+        ['edge', 'fresh']);
+    // The expired history copy is gone, but the favorite survives.
+    assert.deepEqual(state.favorites.map(e => e.text), ['old']);
+
+    // A larger limit prunes nothing further at the same instant.
+    assert.equal(pruneExpiredHistory(state, {now, maxAgeHours: 24 * 30}), 0);
+});
+
+test('pruneExpiredHistory treats unknown-age entries as expired', () => {
+    const state = emptyState();
+    state.history = [
+        {id: 'legacy', text: 'legacy', label: '', createdAt: 0, pinnedAt: null},
+    ];
+    const now = 1000 * MS_PER_HOUR;
+    assert.equal(countExpiredHistory(state, {now, maxAgeHours: 24}), 1);
+    assert.equal(pruneExpiredHistory(state, {now, maxAgeHours: 24}), 1);
+    assert.equal(state.history.length, 0);
+});
+
+test('applyHistoryCleanup: clear-on-startup wins over age pruning', () => {
+    const state = emptyState();
+    const opts = {idFactory: ids()};
+    addToHistory(state, 'hist', {...opts, now: 1});
+    pinByText(state, 'fav', {...opts, now: 1});
+
+    const cleared = applyHistoryCleanup(state,
+        {now: 2, maxAgeHours: 0, clearOnStartup: true});
+    assert.deepEqual(cleared, {removed: 1, clearedAll: true});
+    assert.equal(state.history.length, 0);
+    assert.equal(state.favorites.length, 1, 'favorites are kept');
+
+    addToHistory(state, 'again', {...opts, now: 1});
+    const untouched = applyHistoryCleanup(state,
+        {now: 2, maxAgeHours: 0, clearOnStartup: false});
+    assert.deepEqual(untouched, {removed: 0, clearedAll: false});
+    assert.equal(state.history.length, 1);
 });
 
 test('normalizeText unifies line endings and rejects non-strings', () => {
