@@ -342,6 +342,98 @@ export function wipeFavorites(state) {
     return state;
 }
 
+/**
+ * Stable partition: entries whose text is also a favorite come first
+ * (in their original relative order), followed by the remaining entries
+ * in their original order. Used to surface favorites on top of History.
+ */
+export function favoritesFirst(entries, favorites) {
+    const favoriteTexts = new Set(
+        (favorites ?? []).map(entry => entry.text));
+    const pinned = [];
+    const rest = [];
+    for (const entry of entries ?? []) {
+        if (favoriteTexts.has(entry.text))
+            pinned.push(entry);
+        else
+            rest.push(entry);
+    }
+    return [...pinned, ...rest];
+}
+
+/**
+ * Position for the picker panel next to the cursor: prefer below-right of
+ * the pointer by `offset`, flip to the other side when that would overflow
+ * the monitor's inset bounds, then clamp so the panel stays fully visible
+ * on the monitor. Pure geometry; all coordinates are stage coordinates.
+ */
+function clampedPanelBounds(monitor, panelWidth, panelHeight, edge) {
+    const minX = monitor.x + edge;
+    const minY = monitor.y + edge;
+    return {
+        minX,
+        minY,
+        maxX: Math.max(minX, monitor.x + monitor.width - panelWidth - edge),
+        maxY: Math.max(minY, monitor.y + monitor.height - panelHeight - edge),
+    };
+}
+
+function clampToBounds(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+}
+
+export function computeCursorPanelPosition({
+    pointer,
+    monitor,
+    panelWidth,
+    panelHeight,
+    offset = 16,
+    edge = 12,
+}) {
+    const {minX, minY, maxX, maxY} =
+        clampedPanelBounds(monitor, panelWidth, panelHeight, edge);
+
+    let x = pointer.x + offset;
+    if (x > maxX)
+        x = pointer.x - panelWidth - offset;
+    let y = pointer.y + offset;
+    if (y > maxY)
+        y = pointer.y - panelHeight - offset;
+
+    return {
+        x: clampToBounds(x, minX, maxX),
+        y: clampToBounds(y, minY, maxY),
+    };
+}
+
+/**
+ * Position for the picker panel anchored under a point (e.g. the panel
+ * icon): horizontally centered on `anchorCenterX`, placed `offset` below
+ * `anchorBottomY`, flipping above the anchor when there is no room below,
+ * then clamped so the panel stays fully visible on the monitor.
+ */
+export function computeAnchoredPanelPosition({
+    anchorCenterX,
+    anchorBottomY,
+    monitor,
+    panelWidth,
+    panelHeight,
+    offset = 8,
+    edge = 12,
+}) {
+    const {minX, minY, maxX, maxY} =
+        clampedPanelBounds(monitor, panelWidth, panelHeight, edge);
+
+    let y = anchorBottomY + offset;
+    if (y > maxY)
+        y = anchorBottomY - panelHeight - offset;
+
+    return {
+        x: clampToBounds(anchorCenterX - panelWidth / 2, minX, maxX),
+        y: clampToBounds(y, minY, maxY),
+    };
+}
+
 /** Case-insensitive substring search over label + text. Empty query returns a copy of all entries. */
 export function searchEntries(entries, query) {
     const list = Array.isArray(entries) ? entries : [];

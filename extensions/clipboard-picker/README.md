@@ -11,8 +11,12 @@ from your favorites or your clipboard history instead of re-copying things.
 - **Favorites** — pin any history item (or type one yourself) with an
   optional label; favorites always persist and are spared when history
   entries are evicted.
-- **Picker popup** — press `<Super>v` (customizable) or click the panel
-  icon to open a modal picker with live search over both lists:
+- **Picker popup** — press `<Super>v` (customizable) to open a modal
+  picker next to the cursor, or click the panel icon to open it centered
+  under the icon. Either way it is flipped/clamped to stay fully visible
+  within the monitor borders, with live search over both lists. It opens
+  on Favorites whenever any exist, and favorites also surface at the top
+  of the History list:
   `↑`/`↓` navigate, `Enter` copies the selection to the clipboard and
   closes, `Tab` switches Favorites/History, `Ctrl+P` pins/unpins, `Del`
   deletes (with an inline confirm for favorites), `Esc` closes.
@@ -33,9 +37,10 @@ from your favorites or your clipboard history instead of re-copying things.
 The extension watches GNOME clipboard ownership changes (via
 `MetaSelection`, with `St.Clipboard` and polling fallbacks) and records
 plain-text copies. Selecting an item in the
-picker copies it back to the system clipboard — you then paste as usual
-with `Ctrl+V`; no synthetic paste is attempted, since that is unreliable
-under Wayland.
+picker copies it back to the system clipboard and attempts a synthetic
+paste (`Ctrl+V`) where the Shell exposes a safe virtual-keyboard API
+(mutter ≥ 47). On GNOME 46 there is no safe synthetic-paste API for
+extensions, so paste manually with `Ctrl+V` there.
 
 History and favorites live in a single JSON file at
 `~/.local/share/clipboard-picker/clipboard.json` (directory `0700`, file
@@ -93,9 +98,11 @@ gnome-extensions enable clipboard-picker
 ## Usage
 
 1. Copy any text (`Ctrl+C`) — it is recorded in history.
-2. Press `<Super>v` (or click the panel icon) to open the picker.
-3. Type to filter, use `↑`/`↓`, and press `Enter` to copy an item back
-   to the clipboard, then paste with `Ctrl+V`.
+2. Press `<Super>v` to open the picker next to the cursor (or click the
+   panel icon to open it centered under the icon).
+3. Type to filter, use `↑`/`↓`, and press `Enter` to select an item. It
+   is copied to the clipboard (and pasted automatically where the Shell
+   supports synthetic keys); otherwise paste with `Ctrl+V`.
 4. Press `Ctrl+P` on an item (or its star button) to pin it as a
    favorite; favorites can have labels and are edited in Preferences.
 5. Press `Tab` to switch between the Favorites and History tabs.

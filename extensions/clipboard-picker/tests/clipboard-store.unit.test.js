@@ -20,6 +20,9 @@ import {
     updateFavorite,
     wipeHistory,
     wipeFavorites,
+    favoritesFirst,
+    computeCursorPanelPosition,
+    computeAnchoredPanelPosition,
     searchEntries,
     entrySnippet,
     entryTitle,
@@ -208,6 +211,123 @@ test('wipeHistory leaves favorites; wipeFavorites leaves history', () => {
     wipeFavorites(state);
     assert.equal(state.favorites.length, 0);
     assert.equal(state.history.length, 1);
+});
+
+test('favoritesFirst surfaces favorites on top, stably', () => {
+    const mk = text => ({id: text, text, label: '', createdAt: 0, pinnedAt: null});
+    const entries = [mk('newest'), mk('fav-b'), mk('middle'), mk('fav-a')];
+    const favorites = [mk('fav-a'), mk('fav-b')];
+
+    assert.deepEqual(
+        favoritesFirst(entries, favorites).map(e => e.text),
+        ['fav-b', 'fav-a', 'newest', 'middle'],
+        'favorites keep their relative order and come first');
+    assert.deepEqual(favoritesFirst(entries, []).map(e => e.text),
+        entries.map(e => e.text), 'no favorites: order unchanged');
+    assert.deepEqual(favoritesFirst([], favorites), []);
+    assert.deepEqual(favoritesFirst(null, null), []);
+    assert.deepEqual(favoritesFirst(entries, null).map(e => e.text),
+        entries.map(e => e.text), 'null favorites tolerated');
+});
+
+test('computeCursorPanelPosition places panel below-right of the cursor', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const pos = computeCursorPanelPosition({
+        pointer: {x: 100, y: 100}, monitor, panelWidth: 600, panelHeight: 500,
+    });
+    assert.deepEqual(pos, {x: 116, y: 116});
+});
+
+test('computeCursorPanelPosition flips at right and bottom edges', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const size = {monitor, panelWidth: 600, panelHeight: 500};
+
+    // Right edge: 1800 + 16 + 600 would overflow; flip to the left side.
+    assert.deepEqual(
+        computeCursorPanelPosition({pointer: {x: 1800, y: 100}, ...size}),
+        {x: 1184, y: 116});
+    // Bottom edge: flip above the cursor.
+    assert.deepEqual(
+        computeCursorPanelPosition({pointer: {x: 100, y: 1000}, ...size}),
+        {x: 116, y: 484});
+    // Bottom-right corner: flip both axes.
+    assert.deepEqual(
+        computeCursorPanelPosition({pointer: {x: 1900, y: 1070}, ...size}),
+        {x: 1284, y: 554});
+});
+
+test('computeCursorPanelPosition clamps to monitor insets', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const size = {monitor, panelWidth: 600, panelHeight: 500};
+
+    // Pointer in the top-left corner still respects the 12px inset via
+    // the offset-preferred position (16 >= 12, so no clamping needed).
+    assert.deepEqual(
+        computeCursorPanelPosition({pointer: {x: 0, y: 0}, ...size}),
+        {x: 16, y: 16});
+    // Custom offset 0 at the very corner clamps up to the inset.
+    assert.deepEqual(
+        computeCursorPanelPosition({
+            pointer: {x: 0, y: 0}, ...size, offset: 0,
+        }),
+        {x: 12, y: 12});
+});
+
+test('computeCursorPanelPosition respects non-zero monitor origin', () => {
+    const monitor = {x: 1920, y: 0, width: 1920, height: 1080};
+    const pos = computeCursorPanelPosition({
+        pointer: {x: 2000, y: 100},
+        monitor, panelWidth: 600, panelHeight: 500,
+    });
+    assert.deepEqual(pos, {x: 2016, y: 116});
+});
+
+test('computeCursorPanelPosition handles a panel larger than the monitor', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const pos = computeCursorPanelPosition({
+        pointer: {x: 960, y: 540},
+        monitor, panelWidth: 3000, panelHeight: 2000,
+    });
+    assert.deepEqual(pos, {x: 12, y: 12},
+        'oversized panel pins to the monitor inset origin');
+});
+
+test('computeAnchoredPanelPosition centers horizontally under the anchor', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const pos = computeAnchoredPanelPosition({
+        anchorCenterX: 960, anchorBottomY: 32,
+        monitor, panelWidth: 600, panelHeight: 500,
+    });
+    // Centered on 960 → x = 960 - 300; just below the anchor.
+    assert.deepEqual(pos, {x: 660, y: 40});
+});
+
+test('computeAnchoredPanelPosition clamps at monitor edges', () => {
+    const monitor = {x: 0, y: 0, width: 1920, height: 1080};
+    const size = {monitor, panelWidth: 600, panelHeight: 500};
+
+    // Anchor at the far left: centering would go negative → clamp to inset.
+    assert.deepEqual(
+        computeAnchoredPanelPosition({
+            anchorCenterX: 40, anchorBottomY: 32, ...size,
+        }),
+        {x: 12, y: 40});
+    // Anchor at the far right → clamp to the right inset.
+    assert.deepEqual(
+        computeAnchoredPanelPosition({
+            anchorCenterX: 1900, anchorBottomY: 32, ...size,
+        }),
+        {x: 1308, y: 40});
+});
+
+test('computeAnchoredPanelPosition flips above when there is no room below', () => {
+    const monitor = {x: 1920, y: 0, width: 1920, height: 1080};
+    const pos = computeAnchoredPanelPosition({
+        anchorCenterX: 2900, anchorBottomY: 1040,
+        monitor, panelWidth: 600, panelHeight: 500,
+    });
+    // Below would overflow the 1080-high monitor → above the anchor.
+    assert.deepEqual(pos, {x: 2600, y: 532});
 });
 
 test('searchEntries matches label and text case-insensitively', () => {

@@ -41,12 +41,12 @@ export default class ClipboardPickerExtension extends Extension {
         this._settings = this.getSettings(SETTINGS_SCHEMA);
         this._captureSeq = 0;
         this._captureTimeout = null;
+        this._pasteTimeout = null;
         this._pollTimeout = null;
         this._watcherTarget = null;
         this._watcherSignalId = null;
         this._keybindingRegistered = false;
         this._settingsSignalIds = [];
-        this._lastTab = null;
         this._lastSeenText = null;
         this._selfCopyText = null;
         this._selfCopyAtUs = 0;
@@ -76,9 +76,6 @@ export default class ClipboardPickerExtension extends Extension {
             onPick: (entry, _tab) => this._copyFromPicker(entry.text),
             onTogglePin: (entry, tab) => this._togglePin(entry, tab),
             onDelete: (entry, tab) => this._deleteEntry(entry, tab),
-            onClose: tab => {
-                this._lastTab = tab;
-            },
         });
 
         this._buildIndicator();
@@ -99,6 +96,10 @@ export default class ClipboardPickerExtension extends Extension {
         if (this._pollTimeout) {
             GLib.source_remove(this._pollTimeout);
             this._pollTimeout = null;
+        }
+        if (this._pasteTimeout) {
+            GLib.source_remove(this._pasteTimeout);
+            this._pasteTimeout = null;
         }
 
         if (this._watcherSignalId !== null && this._watcherTarget) {
@@ -315,10 +316,50 @@ export default class ClipboardPickerExtension extends Extension {
         }
     }
 
+    // Attempt to paste the picked text into the previously focused window
+    // by synthesizing Ctrl+V, but only where the Shell exposes a safe API
+    // for it (Meta.VirtualKeyboard, mutter >= 47). Verified on Shell 46:
+    // Meta.VirtualKeyboard is undefined, and Clutter.VirtualInputDevice
+    // notify_keyval segfaults the nested Shell — so on 46 this quietly
+    // does nothing and the copy-on-pick + manual Ctrl+V flow applies.
+    _trySyntheticPaste() {
+        const VirtualKeyboard = Meta.VirtualKeyboard;
+        if (typeof VirtualKeyboard === 'undefined')
+            return false;
+        try {
+            const session = typeof VirtualKeyboard.new_session === 'function'
+                ? VirtualKeyboard.new_session(global.display)
+                : new VirtualKeyboard();
+            if (!session)
+                return false;
+            const time = typeof Meta.get_current_time === 'function'
+                ? Meta.get_current_time()
+                : (GLib.get_monotonic_time() / 1000) >>> 0;
+            if (typeof session.notify_keyval === 'function') {
+                session.notify_keyval(time, Clutter.KEY_Control_L, true);
+                session.notify_keyval(time, Clutter.KEY_v, true);
+                session.notify_keyval(time, Clutter.KEY_v, false);
+                session.notify_keyval(time, Clutter.KEY_Control_L, false);
+            } else if (typeof session.notify_key === 'function') {
+                // Evdev key codes: KEY_LEFTCTRL=37, KEY_V=47.
+                session.notify_key(time, 37, true);
+                session.notify_key(time, 47, true);
+                session.notify_key(time, 47, false);
+                session.notify_key(time, 37, false);
+            } else {
+                return false;
+            }
+            return true;
+        } catch (e) {
+            console.error(`[clipboard-picker] synthetic paste failed: ${e.message}`);
+            return false;
+        }
+    }
+
     _copyFromPicker(text) {
         if (!this._settings)
             return;
-        this._copyToClipboard(text);
+        const copied = this._copyToClipboard(text);
 
         // Picking counts as a fresh copy: move it to the top of history
         // (or add it) instead of duplicating, when history is enabled.
@@ -336,6 +377,21 @@ export default class ClipboardPickerExtension extends Extension {
             } catch (e) {
                 console.error(`[clipboard-picker] failed to record pick: ${e.message}`);
             }
+        }
+
+        // The picker has already closed by the time onPick runs, so focus
+        // is back with the previous window; give it a moment to settle,
+        // then attempt the synthetic paste (no-op where unsupported).
+        if (copied && !this._isScreenLocked()) {
+            if (this._pasteTimeout)
+                GLib.source_remove(this._pasteTimeout);
+            this._pasteTimeout = GLib.timeout_add(
+                GLib.PRIORITY_DEFAULT, 90, () => {
+                    this._pasteTimeout = null;
+                    if (this._settings && !this._isScreenLocked())
+                        this._trySyntheticPaste();
+                    return GLib.SOURCE_REMOVE;
+                });
         }
     }
 
@@ -377,17 +433,19 @@ export default class ClipboardPickerExtension extends Extension {
 
     // ── Picker open/close ──────────────────────────────────────────────────
 
-    _togglePicker() {
+    _togglePicker(source = 'shortcut') {
         if (!this._settings)
             return;
         if (this._picker?.isOpen) {
             this._picker.close();
             return;
         }
-        this._openPicker();
+        this._openPicker(source);
     }
 
-    _openPicker() {
+    // Source 'shortcut' places the picker next to the cursor; 'panel'
+    // centers it under the panel icon.
+    _openPicker(source = 'shortcut') {
         if (!this._settings || !this._picker)
             return;
         if (this._isScreenLocked()) {
@@ -407,17 +465,39 @@ export default class ClipboardPickerExtension extends Extension {
         }
 
         const historyEnabled = this._settings.get_boolean('enable-history');
-        let initialTab = 'history';
-        if (!historyEnabled)
-            initialTab = 'favorites';
-        else if (this._lastTab === 'favorites' || this._lastTab === 'history')
-            initialTab = this._lastTab;
-        else if (state.history.length === 0 && state.favorites.length > 0)
-            initialTab = 'favorites';
+        // Favorites surface first: open on Favorites whenever any exist,
+        // otherwise on History (when enabled).
+        const initialTab = state.favorites.length > 0 || !historyEnabled
+            ? 'favorites'
+            : 'history';
 
-        const opened = this._picker.show({state, historyEnabled, initialTab});
+        let placement = 'cursor';
+        let anchor = null;
+        if (source === 'panel') {
+            placement = 'panel';
+            anchor = this._getPanelAnchor();
+        }
+
+        const opened = this._picker.show(
+            {state, historyEnabled, initialTab, placement, anchor});
         if (!opened)
             Main.notify('Clipboard Picker', 'Could not open the picker');
+    }
+
+    _getPanelAnchor() {
+        if (!this._indicator)
+            return null;
+        try {
+            const [x, y] = this._indicator.get_transformed_position();
+            const [width, height] = this._indicator.get_transformed_size();
+            if (!Number.isFinite(x) || !Number.isFinite(y) ||
+                !Number.isFinite(width) || !Number.isFinite(height))
+                return null;
+            return {centerX: x + width / 2, bottomY: y + height};
+        } catch (e) {
+            console.error(`[clipboard-picker] panel anchor failed: ${e.message}`);
+            return null;
+        }
     }
 
     // ── Panel indicator ────────────────────────────────────────────────────
@@ -448,7 +528,7 @@ export default class ClipboardPickerExtension extends Extension {
             if (button === 3)
                 return Clutter.EVENT_PROPAGATE;
             this._indicator?.menu?.close();
-            this._togglePicker();
+            this._togglePicker('panel');
             return Clutter.EVENT_STOP;
         });
 
@@ -475,7 +555,7 @@ export default class ClipboardPickerExtension extends Extension {
         const historyEnabled = this._settings.get_boolean('enable-history');
 
         const openItem = new PopupMenu.PopupMenuItem('Open Clipboard Picker…');
-        openItem.connect('activate', () => this._openPicker());
+        openItem.connect('activate', () => this._openPicker('panel'));
         menu.addMenuItem(openItem);
 
         const seen = new Set();

@@ -1,20 +1,25 @@
 import GLib from 'gi://GLib';
 import Clutter from 'gi://Clutter';
+import Pango from 'gi://Pango';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {
+    computeAnchoredPanelPosition,
+    computeCursorPanelPosition,
     entrySnippet,
     entryTitle,
+    favoritesFirst,
     isFavorite,
     searchEntries,
 } from '../lib/clipboard-store.js';
 
 // Modal clipboard picker overlay, modeled on the monitor-layout-switcher's
 // switcher (extensions/monitor-layout-switcher/extension.js):
-// full-stage backdrop, centered panel, Main.pushModal grab, key focus on
+// full-stage backdrop, panel next to the cursor (centered fallback when
+// the pointer position is unavailable), Main.pushModal grab, key focus on
 // the search entry, and full cleanup on close/destroy.
 //
 // Callbacks supplied by the extension (all state mutations happen there;
@@ -26,8 +31,11 @@ import {
 
 const PANEL_WIDTH = 600;
 const PANEL_MARGIN = 40;
-const LIST_HEIGHT = 360;
-const HINT_TEXT = '↑↓ navigate • Enter copy • Tab Favorites/History • ' +
+const LIST_HEIGHT = 320;
+const CURSOR_OFFSET = 16;
+const PANEL_ANCHOR_OFFSET = 8;
+const EDGE_MARGIN = 12;
+const HINT_TEXT = '↑↓ navigate • Enter select • Tab Favorites/History • ' +
     'Ctrl+P pin • Del delete • Esc close';
 const CONFIRM_DELETE_TEXT = 'Delete this favorite? Press Del again to confirm.';
 const EMPTY_FAVORITES_TEXT = 'No favorites yet.\n' +
@@ -44,6 +52,28 @@ function getPrimaryMonitorRect() {
         width: global.stage.width,
         height: global.stage.height,
     };
+}
+
+function getPointerCoords() {
+    // Pattern mirrors extensions/razer-keyboard-rgb-control/ui/monitor-placement.js.
+    try {
+        const pointer = global.get_pointer?.();
+        if (Array.isArray(pointer) && pointer.length >= 2 &&
+            Number.isFinite(pointer[0]) && Number.isFinite(pointer[1]))
+            return {x: pointer[0], y: pointer[1]};
+    } catch {
+        // Fall back to centered placement when pointer lookup is unavailable.
+    }
+    return null;
+}
+
+function getMonitorContainingPoint(x, y) {
+    for (const monitor of Main.layoutManager.monitors ?? []) {
+        if (x >= monitor.x && x < monitor.x + monitor.width &&
+            y >= monitor.y && y < monitor.y + monitor.height)
+            return monitor;
+    }
+    return null;
 }
 
 export class ClipboardPicker {
@@ -68,7 +98,7 @@ export class ClipboardPicker {
         return !this._closed && this._overlay !== null;
     }
 
-    show({state, historyEnabled, initialTab}) {
+    show({state, historyEnabled, initialTab, placement = 'cursor', anchor = null}) {
         if (this.isOpen)
             return true;
         if (!state) {
@@ -77,6 +107,15 @@ export class ClipboardPicker {
         }
 
         this._closed = false;
+        // Placement modes: 'cursor' (next to pointer, centered fallback),
+        // 'panel' (centered under the panel icon anchor), 'centered'
+        // (panel requested but no usable anchor).
+        this._placementMode = placement === 'panel'
+            ? (anchor ? 'panel' : 'centered')
+            : 'cursor';
+        this._anchor = anchor;
+        this._placementPointer = null;
+        this._placementMonitor = null;
         this._state = state;
         this._historyEnabled = historyEnabled !== false;
         this._tab = !this._historyEnabled
@@ -108,6 +147,10 @@ export class ClipboardPicker {
         try {
             this._entry?.grab_key_focus();
             this._render();
+            // Position after the first render, when the panel height is
+            // measurable with rows and theme applied, so clamping to the
+            // monitor bounds uses the real size.
+            this._positionPanel();
         } catch (e) {
             console.error(`[clipboard-picker] failed to render picker: ${e.message}`);
             this._destroy();
@@ -150,6 +193,45 @@ export class ClipboardPicker {
         this._render();
     }
 
+    _positionPanel() {
+        if (!this._panel || this._placementMode === 'centered')
+            return;
+
+        let panelHeight = LIST_HEIGHT + 200;
+        try {
+            const [, naturalHeight] =
+                this._panel.get_preferred_height(this._panelWidth);
+            if (naturalHeight > 0)
+                panelHeight = naturalHeight;
+        } catch {
+            // Keep the estimate; clamping remains conservative.
+        }
+
+        let pos = null;
+        if (this._placementMode === 'panel' && this._anchor) {
+            pos = computeAnchoredPanelPosition({
+                anchorCenterX: this._anchor.centerX,
+                anchorBottomY: this._anchor.bottomY,
+                monitor: this._placementMonitor ?? getPrimaryMonitorRect(),
+                panelWidth: this._panelWidth,
+                panelHeight,
+                offset: PANEL_ANCHOR_OFFSET,
+                edge: EDGE_MARGIN,
+            });
+        } else if (this._placementPointer) {
+            pos = computeCursorPanelPosition({
+                pointer: this._placementPointer,
+                monitor: this._placementMonitor ?? getPrimaryMonitorRect(),
+                panelWidth: this._panelWidth,
+                panelHeight,
+                offset: CURSOR_OFFSET,
+                edge: EDGE_MARGIN,
+            });
+        }
+        if (pos)
+            this._panel.set_position(pos.x, pos.y);
+    }
+
     _destroy() {
         this._closed = true;
 
@@ -167,6 +249,12 @@ export class ClipboardPicker {
 
         overlay?.destroy();
         this._overlay = null;
+        this._panel = null;
+        this._panelWidth = 0;
+        this._placementMode = null;
+        this._placementPointer = null;
+        this._placementMonitor = null;
+        this._anchor = null;
         this._entry = null;
         this._listBox = null;
         this._scrollView = null;
@@ -182,15 +270,65 @@ export class ClipboardPicker {
         const list = this._tab === 'favorites'
             ? this._state.favorites
             : this._state.history;
-        return searchEntries(list, this._entry?.get_text() ?? '');
+        const matches = searchEntries(list, this._entry?.get_text() ?? '');
+        // In History, surface favorites above the rest (recency order is
+        // kept within each group).
+        return this._tab === 'history'
+            ? favoritesFirst(matches, this._state.favorites)
+            : matches;
+    }
+
+    _makeSingleLineLabel(text, styleClass) {
+        const label = new St.Label({
+            text,
+            style_class: styleClass,
+            x_expand: true,
+            x_align: Clutter.ActorAlign.START,
+        });
+        // Keep rows to one line: ellipsize at the end instead of wrapping
+        // (wrapping inflates row height and can clip text at the edges).
+        try {
+            label.set_property('ellipsize', Pango.EllipsizeMode.END);
+        } catch {
+            // Ellipsize property unavailable on this Shell version; the
+            // JS-side truncation in entryTitle/entrySnippet still applies.
+        }
+        try {
+            label.set_property('line-wrap', false);
+        } catch {
+            // See above.
+        }
+        return label;
     }
 
     _build() {
         const stageWidth = global.stage.width;
         const stageHeight = global.stage.height;
-        const monitor = getPrimaryMonitorRect();
+        // Resolve placement: panel-icon anchor, live pointer, or centered
+        // fallback. Positioning itself is deferred to _positionPanel()
+        // after the first render (see show()).
+        const pointer = this._placementMode === 'cursor'
+            ? getPointerCoords()
+            : null;
+        let monitor = getPrimaryMonitorRect();
+        if (this._placementMode === 'panel' && this._anchor) {
+            monitor = getMonitorContainingPoint(
+                this._anchor.centerX, this._anchor.bottomY) ?? monitor;
+        } else if (pointer) {
+            monitor = getMonitorContainingPoint(pointer.x, pointer.y) ??
+                monitor;
+        }
+        this._placementPointer = pointer;
+        this._placementMonitor = monitor;
+        const useDirectPlacement = this._placementMode === 'panel' ||
+            pointer !== null;
         const panelWidth = Math.max(
             280, Math.min(PANEL_WIDTH, stageWidth - PANEL_MARGIN));
+        this._panelWidth = panelWidth;
+        // Keep the whole panel on screen on short displays: shrink the
+        // list viewport before it would push the panel past the bottom.
+        const listHeight = Math.max(
+            120, Math.min(LIST_HEIGHT, monitor.height - 240));
 
         const overlay = new St.Widget({
             reactive: true,
@@ -215,23 +353,37 @@ export class ClipboardPicker {
         });
         overlay.add_child(backdrop);
 
-        const monitorBin = new St.Widget({
-            x: monitor.x,
-            y: monitor.y,
-            width: monitor.width,
-            height: monitor.height,
-            layout_manager: new Clutter.BinLayout(),
-        });
-        overlay.add_child(monitorBin);
+        // Direct placement (cursor or panel anchor) positions the panel
+        // explicitly in _positionPanel(); otherwise use the centered
+        // BinLayout placement.
+        let monitorBin = null;
+        if (!useDirectPlacement) {
+            monitorBin = new St.Widget({
+                x: monitor.x,
+                y: monitor.y,
+                width: monitor.width,
+                height: monitor.height,
+                layout_manager: new Clutter.BinLayout(),
+            });
+            overlay.add_child(monitorBin);
+        }
 
         const panel = new St.BoxLayout({
             vertical: true,
             style_class: 'cp-panel',
             width: panelWidth,
-            x_align: Clutter.ActorAlign.CENTER,
-            y_align: Clutter.ActorAlign.CENTER,
+            ...(useDirectPlacement
+                ? {}
+                : {
+                      x_align: Clutter.ActorAlign.CENTER,
+                      y_align: Clutter.ActorAlign.CENTER,
+                  }),
         });
-        monitorBin.add_child(panel);
+        this._panel = panel;
+        if (monitorBin)
+            monitorBin.add_child(panel);
+        else
+            overlay.add_child(panel);
 
         const title = new St.Label({
             text: 'Clipboard Picker',
@@ -309,7 +461,7 @@ export class ClipboardPicker {
         this._scrollView = new St.ScrollView({
             style_class: 'cp-list-scroll',
             overlay_scrollbars: true,
-            height: LIST_HEIGHT,
+            height: listHeight,
             x_expand: true,
         });
         this._scrollView.set_policy(St.PolicyType.NEVER, St.PolicyType.AUTOMATIC);
@@ -577,7 +729,12 @@ export class ClipboardPicker {
             this._confirmDeleteId === entry.id;
         const favorite = isFavorite(this._state, entry.text);
 
-        const row = new St.Widget({
+        // The row itself is the horizontal box: the text box expands to
+        // fill the row (pushing the fixed-size action buttons to the
+        // right edge), and everything is vertically centered. A nested
+        // inner box inside a plain St.Widget does not reliably fill the
+        // row width, which left the buttons hugging the text.
+        const row = new St.BoxLayout({
             reactive: true,
             can_focus: false,
             style_class: 'cp-entry' +
@@ -598,39 +755,29 @@ export class ClipboardPicker {
             return Clutter.EVENT_PROPAGATE;
         });
 
-        const rowBox = new St.BoxLayout({
-            style_class: 'cp-entry-box',
-            x_expand: true,
-        });
-        row.add_child(rowBox);
-
         const textBox = new St.BoxLayout({
             vertical: true,
             style_class: 'cp-entry-textbox',
             x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
         });
-        rowBox.add_child(textBox);
+        row.add_child(textBox);
 
         const titleText = entryTitle(entry);
-        const title = new St.Label({
-            text: titleText,
-            style_class: entry.label ? 'cp-entry-label' : 'cp-entry-title',
-            x_expand: true,
-        });
+        const title = this._makeSingleLineLabel(
+            titleText, entry.label ? 'cp-entry-label' : 'cp-entry-title');
         textBox.add_child(title);
 
-        const snippet = entrySnippet(entry.text);
+        const snippet = entrySnippet(entry.text, {maxLines: 1, maxChars: 120});
         if (snippet !== titleText) {
-            textBox.add_child(new St.Label({
-                text: snippet,
-                style_class: 'cp-entry-text',
-                x_expand: true,
-            }));
+            textBox.add_child(this._makeSingleLineLabel(
+                snippet, 'cp-entry-text'));
         }
 
         const pinBtn = new St.Button({
             style_class: 'cp-row-btn',
             can_focus: false,
+            y_align: Clutter.ActorAlign.CENTER,
             child: new St.Icon({
                 icon_name: favorite ? 'starred-symbolic' : 'non-starred-symbolic',
                 icon_size: 16,
@@ -641,11 +788,12 @@ export class ClipboardPicker {
             this._togglePin(entry);
             return Clutter.EVENT_STOP;
         });
-        rowBox.add_child(pinBtn);
+        row.add_child(pinBtn);
 
         const deleteBtn = new St.Button({
             style_class: 'cp-row-btn cp-row-btn-delete',
             can_focus: false,
+            y_align: Clutter.ActorAlign.CENTER,
             child: new St.Icon({
                 icon_name: 'user-trash-symbolic',
                 icon_size: 16,
@@ -656,7 +804,7 @@ export class ClipboardPicker {
             this._deleteEntry(entry);
             return Clutter.EVENT_STOP;
         });
-        rowBox.add_child(deleteBtn);
+        row.add_child(deleteBtn);
 
         return row;
     }
