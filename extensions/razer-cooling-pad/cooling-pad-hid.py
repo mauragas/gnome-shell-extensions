@@ -167,7 +167,7 @@ def fan_keepalive_state_path() -> Path:
 
 def write_json_file(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(path.suffix + ".tmp")
+    temp_path = path.with_name(f"{path.name}.tmp{os.getpid()}")
     temp_path.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(temp_path, path)
 
@@ -722,6 +722,7 @@ class PadWatchState:
     # Last LED color successfully applied by the watcher; intentionally not
     # cleared by reset(), which only ends the notification episode.
     applied_color: tuple[int, int, int] | None = None
+    last_device_identity: str | None = None
     # Thermal fan boost; intentionally not cleared by reset() either.
     fan_percent: int = DEFAULT_FAN_PERCENT
     boosted: bool = False
@@ -1102,6 +1103,14 @@ def apply_watch_color(
         state.applied_color = None
         return
 
+    # A replug/reconnect makes the keepalive rewrite the state-file color;
+    # force a rewrite of the watcher color for the new device identity.
+    identity = get_keepalive_device_identity(info)
+    if identity is not None and state.last_device_identity not in (None, identity):
+        state.applied_color = None
+    if identity is not None:
+        state.last_device_identity = identity
+
     desired = PAD_OFF_RGB if off else PAD_ON_RGB
     if state.applied_color == desired:
         return
@@ -1124,6 +1133,7 @@ def run_pad_watch_tick(
     notifier: Notifier = send_notification,
     color_writer: Callable[[int, int, int], object] = _write_watch_color,
     percent_writer: Callable[[int], object] = _write_keepalive_percent,
+    state_reader: Callable[[], dict[str, object] | None] = read_keepalive_state,
 ) -> PadWatchState:
     current = time.monotonic() if now is None else now
     if (
@@ -1149,13 +1159,24 @@ def run_pad_watch_tick(
         state.reset_fan_boost()
         desired_percent = DEFAULT_FAN_PERCENT
 
-    if desired_percent != state.fan_percent:
+    # Compare against the keepalive state file (the percent the loop actually
+    # applies), not just internal tracking, so manual out-of-band changes are
+    # normalized back to the desired percent on this poll.
+    file_state = state_reader()
+    file_percent = (
+        clamp_percent(file_state.get("percent", desired_percent))
+        if isinstance(file_state, dict)
+        else desired_percent
+    )
+    if desired_percent != file_percent:
         try:
             percent_writer(desired_percent)
         except OSError as exc:
             _watch_log(f"fan percent update failed: {exc}")
         else:
             state.fan_percent = desired_percent
+    else:
+        state.fan_percent = desired_percent
 
     return evaluate_pad_watch(state, now=current, off=off, readings=readings, notifier=notifier)
 

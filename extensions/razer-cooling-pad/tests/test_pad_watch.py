@@ -61,6 +61,10 @@ LOW_READINGS = [
     cooling_pad_hid.ThermalReading("gpu", "edge", 45.0),
     cooling_pad_hid.ThermalReading("ssd", "nvme0", 35.0),
 ]
+def _fake_state_reader(percent: int):
+    return lambda: {"percent": percent}
+
+
 HOT_CPU_READINGS = [
     cooling_pad_hid.ThermalReading("cpu", "Tctl", 84.0),
     cooling_pad_hid.ThermalReading("gpu", "edge", 45.0),
@@ -421,12 +425,12 @@ class RunPadWatchTickTests(unittest.TestCase):
         cooling_pad_hid.run_pad_watch_tick(
             state, absent, now=0.0, fan_status_reader=fan_reader,
             readings_reader=readings_reader, notifier=notifier,
-            color_writer=color_writer,
+            color_writer=color_writer, state_reader=_fake_state_reader(20),
         )
         cooling_pad_hid.run_pad_watch_tick(
             state, absent, now=3.0, fan_status_reader=fan_reader,
             readings_reader=readings_reader, notifier=notifier,
-            color_writer=color_writer,
+            color_writer=color_writer, state_reader=_fake_state_reader(20),
         )
         self.assertEqual(fan_calls, [])
         self.assertEqual(len(reading_calls), 1)
@@ -436,7 +440,7 @@ class RunPadWatchTickTests(unittest.TestCase):
         cooling_pad_hid.run_pad_watch_tick(
             state, present, now=5.0, fan_status_reader=fan_reader,
             readings_reader=readings_reader, notifier=notifier,
-            color_writer=color_writer,
+            color_writer=color_writer, state_reader=_fake_state_reader(20),
         )
         self.assertEqual(fan_calls, [present])
         self.assertEqual(state.off_since, 0.0)
@@ -458,7 +462,7 @@ class RunPadWatchTickTests(unittest.TestCase):
             cooling_pad_hid.run_pad_watch_tick(
                 state, {"present": True}, now=now, fan_status_reader=fan_reader,
                 readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-                color_writer=color_writer,
+                color_writer=color_writer, state_reader=_fake_state_reader(20),
             )
 
         tick(0.0)
@@ -490,7 +494,7 @@ class RunPadWatchTickTests(unittest.TestCase):
             cooling_pad_hid.run_pad_watch_tick(
                 state, {"present": True}, now=0.0, fan_status_reader=fan_reader,
                 readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-                color_writer=failing_writer,
+                color_writer=failing_writer, state_reader=_fake_state_reader(20),
             )
         self.assertIsNone(state.applied_color)
 
@@ -500,7 +504,7 @@ class RunPadWatchTickTests(unittest.TestCase):
         cooling_pad_hid.run_pad_watch_tick(
             state, {"present": True}, now=5.0, fan_status_reader=fan_reader,
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-            color_writer=succeeding_writer,
+            color_writer=succeeding_writer, state_reader=_fake_state_reader(20),
         )
         self.assertEqual(state.applied_color, cooling_pad_hid.PAD_ON_RGB)
         self.assertEqual(len(color_calls), 2)
@@ -515,10 +519,60 @@ class RunPadWatchTickTests(unittest.TestCase):
             fan_status_reader=lambda info: {},
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
             color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+            state_reader=_fake_state_reader(20),
         )
 
         self.assertEqual(color_calls, [])
         self.assertIsNone(state.applied_color)
+
+    def test_color_reapplied_when_device_identity_changes(self) -> None:
+        state = cooling_pad_hid.PadWatchState()
+        state.applied_color = cooling_pad_hid.PAD_ON_RGB
+        state.last_device_identity = "/dev/bus/usb/005/014"
+        color_calls: list[tuple[int, int, int]] = []
+
+        def fan_reader(info):
+            return {"fanStatusKnown": True, "rpm": 1000}
+
+        # Same device identity: desired color already applied, no rewrite.
+        cooling_pad_hid.run_pad_watch_tick(
+            state,
+            {"present": True, "usbDevicePath": "/dev/bus/usb/005/014"},
+            now=0.0, fan_status_reader=fan_reader,
+            readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
+            color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+            state_reader=_fake_state_reader(20),
+        )
+        self.assertEqual(color_calls, [])
+
+        # Replugged as a new device: keepalive rewrote the state-file color,
+        # so the watcher color must be applied again for the new identity.
+        cooling_pad_hid.run_pad_watch_tick(
+            state,
+            {"present": True, "usbDevicePath": "/dev/bus/usb/005/015"},
+            now=5.0, fan_status_reader=fan_reader,
+            readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
+            color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+            state_reader=_fake_state_reader(20),
+        )
+        self.assertEqual(color_calls, [cooling_pad_hid.PAD_ON_RGB])
+        self.assertEqual(state.last_device_identity, "/dev/bus/usb/005/015")
+
+    def test_tick_normalizes_manual_percent_from_state_file(self) -> None:
+        state = cooling_pad_hid.PadWatchState()
+        percent_calls: list[int] = []
+
+        cooling_pad_hid.run_pad_watch_tick(
+            state, {"present": True}, now=0.0,
+            fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 1000},
+            readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
+            color_writer=lambda r, g, b: None,
+            percent_writer=percent_calls.append,
+            state_reader=_fake_state_reader(50),
+        )
+
+        self.assertEqual(percent_calls, [cooling_pad_hid.DEFAULT_FAN_PERCENT])
+        self.assertEqual(state.fan_percent, cooling_pad_hid.DEFAULT_FAN_PERCENT)
 
 
 HOT_BOOST_READINGS = [
@@ -594,16 +648,22 @@ class FanBoostTests(unittest.TestCase):
         state = cooling_pad_hid.PadWatchState()
         readings = [HOT_BOOST_READINGS]
         percent_calls: list[int] = []
+        file_percent = [20]
 
         def fan_reader(info):
             return {"fanStatusKnown": True, "rpm": 1000}
+
+        def percent_writer(percent):
+            percent_calls.append(percent)
+            file_percent[0] = percent
 
         def tick(now):
             cooling_pad_hid.run_pad_watch_tick(
                 state, {"present": True}, now=now, fan_status_reader=fan_reader,
                 readings_reader=lambda: readings[0], notifier=FakeNotifier(),
                 color_writer=lambda r, g, b: None,
-                percent_writer=percent_calls.append,
+                percent_writer=percent_writer,
+                state_reader=lambda: {"percent": file_percent[0]},
             )
 
         tick(0.0)
@@ -634,6 +694,7 @@ class FanBoostTests(unittest.TestCase):
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
             color_writer=lambda r, g, b: None,
             percent_writer=percent_calls.append,
+            state_reader=_fake_state_reader(30),
         )
 
         self.assertEqual(percent_calls, [cooling_pad_hid.DEFAULT_FAN_PERCENT])
@@ -658,6 +719,7 @@ class FanBoostTests(unittest.TestCase):
                 state, {"present": True}, now=now, fan_status_reader=fan_reader,
                 readings_reader=lambda: HOT_BOOST_READINGS, notifier=FakeNotifier(),
                 color_writer=lambda r, g, b: None, percent_writer=flaky_writer,
+                state_reader=_fake_state_reader(20),
             )
 
         tick(0.0)
