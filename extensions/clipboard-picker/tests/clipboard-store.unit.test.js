@@ -33,6 +33,11 @@ import {
     searchEntries,
     entrySnippet,
     entryTitle,
+    SYNC_FILE_NAME,
+    expandHomePath,
+    resolveSyncPath,
+    sanitizeSettingsSnapshot,
+    parseSyncFile,
 } from '../lib/clipboard-store.js';
 
 function ids(prefix = 'id') {
@@ -475,6 +480,129 @@ test('entrySnippet collapses whitespace and truncates', () => {
     assert.ok(long.length <= 180);
     assert.ok(long.endsWith('…'));
     assert.equal(entrySnippet(''), '');
+});
+
+test('resolveSyncPath appends the default file name for folders only', () => {
+    assert.equal(SYNC_FILE_NAME, 'clipboard.json');
+    assert.equal(resolveSyncPath('/backups', true), '/backups/clipboard.json');
+    assert.equal(resolveSyncPath('/backups/', true), '/backups/clipboard.json');
+    assert.equal(resolveSyncPath('/', true), '/clipboard.json');
+    assert.equal(resolveSyncPath('/backups/my.json', false), '/backups/my.json');
+    assert.equal(resolveSyncPath('', true), '');
+    assert.equal(resolveSyncPath('   ', true), '');
+    assert.equal(resolveSyncPath('/backups/my.json', true), '/backups/my.json/clipboard.json');
+});
+
+test('expandHomePath expands ~ and ~/ against the given home dir', () => {
+    assert.equal(expandHomePath('~', '/home/u'), '/home/u');
+    assert.equal(expandHomePath('~/sync', '/home/u'), '/home/u/sync');
+    assert.equal(expandHomePath('~/sync', '/home/u/'), '/home/u/sync');
+    assert.equal(expandHomePath('/abs/path', '/home/u'), '/abs/path');
+    assert.equal(expandHomePath('~other/path', '/home/u'), '~other/path');
+    assert.equal(expandHomePath('  ~/sync  ', '/home/u'), '/home/u/sync');
+    assert.equal(resolveSyncPath('~/sync', true, '/home/u'), '/home/u/sync/clipboard.json');
+    assert.equal(resolveSyncPath('~/sync/f.json', false, '/home/u'), '/home/u/sync/f.json');
+});
+
+test('sanitizeSettingsSnapshot keeps known typed keys and clamps ints', () => {
+    const snapshot = sanitizeSettingsSnapshot({
+        'enable-history': false,
+        'show-panel-icon': true,
+        'clear-history-on-startup': true,
+        'history-limit': 99999,
+        'history-max-age-hours': 25.9,
+        'open-picker': ['<Super>v', '<Super>c'],
+        'sync-file-path': '/should/be/dropped.json',
+        'unknown-key': 'nope',
+    });
+    assert.deepEqual(snapshot, {
+        'enable-history': false,
+        'show-panel-icon': true,
+        'clear-history-on-startup': true,
+        'history-limit': 500,
+        'history-max-age-hours': 25,
+        'open-picker': ['<Super>v', '<Super>c'],
+    });
+
+    // Wrongly-typed values are dropped, not coerced to defaults.
+    assert.deepEqual(sanitizeSettingsSnapshot({
+        'enable-history': 'yes',
+        'history-limit': '100',
+        'history-max-age-hours': null,
+        'open-picker': '<Super>v',
+    }), {});
+    assert.deepEqual(sanitizeSettingsSnapshot({
+        'history-limit': 5,
+        'open-picker': [],
+    }), {'history-limit': 10, 'open-picker': []});
+    assert.deepEqual(sanitizeSettingsSnapshot(null), {});
+    assert.deepEqual(sanitizeSettingsSnapshot([1, 2]), {});
+    assert.deepEqual(sanitizeSettingsSnapshot('x'), {});
+});
+
+test('parseSyncFile accepts sync and legacy forms and normalizes entries', () => {
+    const entry = {id: 'a', text: 'keep', label: 'L', createdAt: 5, pinnedAt: 6};
+
+    const sync = parseSyncFile(JSON.stringify({
+        version: 1,
+        settings: {'history-limit': 42, 'enable-history': true},
+        favorites: [entry],
+        history: [{id: 'b', text: 'gone'}],
+    }));
+    assert.equal(sync.ok, true);
+    assert.equal(sync.state.favorites[0].text, 'keep');
+    assert.equal(sync.state.history[0].text, 'gone');
+    assert.deepEqual(sync.settings, {'history-limit': 42, 'enable-history': true});
+
+    // Legacy built-in file (no settings section) is a valid restore source.
+    const legacy = parseSyncFile(JSON.stringify({version: 1, favorites: [entry]}));
+    assert.equal(legacy.ok, true);
+    assert.deepEqual(legacy.settings, {});
+    assert.deepEqual(legacy.state.history, []);
+
+    // Empty-but-valid object: missing sections default.
+    const empty = parseSyncFile('{}');
+    assert.equal(empty.ok, true);
+    assert.deepEqual(empty.state, emptyState());
+});
+
+test('parseSyncFile rejects corrupt or wrong-shape contents', () => {
+    assert.equal(parseSyncFile('not json {').ok, false);
+    assert.equal(parseSyncFile('').ok, false);
+    assert.equal(parseSyncFile('[]').ok, false);
+    assert.equal(parseSyncFile('null').ok, false);
+    assert.equal(parseSyncFile(undefined).ok, false);
+    assert.equal(parseSyncFile(JSON.stringify({version: 2})).ok, false);
+    assert.equal(parseSyncFile(JSON.stringify({favorites: {}})).ok, false);
+    assert.equal(parseSyncFile(JSON.stringify({history: 'x'})).ok, false);
+    assert.equal(parseSyncFile(JSON.stringify({settings: []})).ok, false);
+    assert.ok(parseSyncFile(JSON.stringify({settings: []})).error.includes('settings'));
+});
+
+test('serialize with a settings snapshot round-trips through parseSyncFile', () => {
+    const state = emptyState();
+    const opts = {idFactory: ids(), now: 7};
+    addToHistory(state, 'copied', opts);
+    pinByText(state, 'pinned', opts);
+
+    const plain = JSON.parse(serialize(state));
+    assert.equal('settings' in plain, false);
+
+    const withSettings = serialize(state, {
+        'history-limit': 99999,
+        'show-panel-icon': false,
+        'sync-file-path': '/dropped.json',
+    });
+    const parsed = parseSyncFile(withSettings);
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(parsed.state, state);
+    assert.deepEqual(parsed.settings, {'history-limit': 500, 'show-panel-icon': false});
+
+    // An empty/invalid snapshot falls back to the legacy shape.
+    assert.equal('settings' in JSON.parse(serialize(state, {})), false);
+    assert.equal('settings' in JSON.parse(serialize(state, {nope: 1})), false);
+    // deserialize() ignores the settings section entirely.
+    assert.deepEqual(deserialize(withSettings), state);
 });
 
 test('entryTitle prefers the label, then a one-line snippet', () => {

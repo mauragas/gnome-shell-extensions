@@ -10,6 +10,7 @@ import {
     HOURS_PER_DAY,
     MAX_HISTORY_MAX_AGE_HOURS,
     MAX_ITEM_BYTES,
+    SETTINGS_SNAPSHOT_KEYS,
     clampHistoryMaxAgeHours,
     countExpiredHistory,
     describeHistoryMaxAge,
@@ -25,8 +26,18 @@ import {
     wipeHistory,
 } from './lib/clipboard-store.js';
 import {
+    collectStoreSettingsSnapshot,
+    configureStoreSettings,
+    getActiveStorePath,
+    getConfiguredSyncPath,
     getStorePath,
+    isSyncFileBlocked,
+    isSyncFileMode,
+    loadBuiltInStoreFile,
     loadStoreFile,
+    probeSyncFile,
+    resolveSyncFilePath,
+    saveStoreFileAt,
     updateStoreFile,
 } from './storage.js';
 
@@ -88,6 +99,10 @@ export default class ClipboardPickerPreferences extends ExtensionPreferences {
             this._settings = this.getSettings(SETTINGS_SCHEMA);
             this._signalIds = [];
             this._syncingLimit = false;
+            this._snapshotWriteTimeout = null;
+            // Point the storage layer at the sync file (if configured)
+            // so every load/update below targets the active store.
+            configureStoreSettings(this._settings);
 
             window.set_default_size(580, -1);
 
@@ -100,6 +115,8 @@ export default class ClipboardPickerPreferences extends ExtensionPreferences {
             this._buildBehaviorGroup(page);
             this._buildFavoritesGroup(page);
             this._buildStorageGroup(page);
+            this._buildSyncGroup(page);
+            this._connectSnapshotWriter();
             this._buildCleanupPage(window);
 
             this._rebuildFavoritesList();
@@ -107,9 +124,14 @@ export default class ClipboardPickerPreferences extends ExtensionPreferences {
             this._refreshExpiredCount();
 
             window.connect('close-request', () => {
+                if (this._snapshotWriteTimeout) {
+                    GLib.source_remove(this._snapshotWriteTimeout);
+                    this._snapshotWriteTimeout = null;
+                }
                 for (const id of this._signalIds ?? [])
                     this._settings?.disconnect(id);
                 this._signalIds = [];
+                configureStoreSettings(null);
             });
         } catch (e) {
             console.error(`[clipboard-picker prefs] failed to build: ${e.message}`);
@@ -486,6 +508,307 @@ export default class ClipboardPickerPreferences extends ExtensionPreferences {
         });
     }
 
+    // ── Sync file (Data group) ───────────────────────────────────────────
+    // One JSON file holding favorites, history, and a settings
+    // snapshot, handy for backups and sync (a folder selection uses
+    // clipboard.json inside it). The path itself stays in the
+    // `sync-file-path` GSettings key (the bootstrap pointer); switching
+    // to an existing file applies after
+    // an extension restart (pending handshake, see storage.js), while
+    // creating a new file seeds it from the built-in store immediately.
+
+    _buildSyncGroup(page) {
+        const settings = this._settings;
+        const group = new Adw.PreferencesGroup({
+            title: 'Data',
+            description: escapeMarkup(
+                'Store favorites, history and settings in a single ' +
+                'file — handy for backups and sync. After a reinstall, ' +
+                'set the same path again to restore everything. ' +
+                'Selecting a folder uses clipboard.json inside it.'),
+        });
+        page.add(group);
+
+        const row = new Adw.ActionRow({
+            title: 'Data File',
+            subtitle_lines: 0,
+        });
+        group.add(row);
+        this._syncFileRow = row;
+
+        const entry = new Gtk.Entry({
+            text: getConfiguredSyncPath(),
+            width_chars: 30,
+            placeholder_text: 'No file — built-in storage',
+            tooltip_text: 'Path to the JSON sync file, or a folder ' +
+                'containing clipboard.json',
+        });
+        row.add_suffix(entry);
+        this._syncEntry = entry;
+
+        const chooseButton = new Gtk.MenuButton({
+            icon_name: 'folder-open-symbolic',
+            tooltip_text: 'Choose Folder or File…',
+            valign: Gtk.Align.CENTER,
+            css_classes: ['flat'],
+        });
+        row.add_suffix(chooseButton);
+
+        const choosePopover = new Gtk.Popover();
+        const chooseBox = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 2,
+            margin_top: 6,
+            margin_bottom: 6,
+            margin_start: 6,
+            margin_end: 6,
+        });
+        const chooseFolderButton = new Gtk.Button({
+            label: 'Choose Folder…',
+            tooltip_text: 'Use clipboard.json in the selected folder',
+            css_classes: ['flat'],
+        });
+        const chooseFileButton = new Gtk.Button({
+            label: 'Choose Existing File…',
+            tooltip_text: 'Pick a sync file to restore from',
+            css_classes: ['flat'],
+        });
+        chooseBox.append(chooseFolderButton);
+        chooseBox.append(chooseFileButton);
+        choosePopover.set_child(chooseBox);
+        chooseButton.set_popover(choosePopover);
+
+        const applyButton = new Gtk.Button({
+            label: 'Set',
+            tooltip_text: 'Use this sync file',
+            valign: Gtk.Align.CENTER,
+            sensitive: false,
+            css_classes: ['flat'],
+        });
+        row.add_suffix(applyButton);
+        this._syncApplyButton = applyButton;
+
+        const clearButton = new Gtk.Button({
+            label: 'Clear',
+            tooltip_text: 'Stop using the sync file',
+            valign: Gtk.Align.CENTER,
+            visible: getConfiguredSyncPath() !== '',
+            css_classes: ['flat'],
+        });
+        row.add_suffix(clearButton);
+        this._syncClearButton = clearButton;
+
+        const entryPathChosen = path => {
+            const resolved = resolveSyncFilePath(path);
+            entry.set_text(resolved);
+            applyButton.sensitive = resolved !== getConfiguredSyncPath();
+        };
+        chooseFolderButton.connect('clicked', () => {
+            choosePopover.popdown();
+            const dialog = new Gtk.FileDialog({
+                title: 'Choose Folder',
+                accept_label: 'Select',
+            });
+            dialog.select_folder(this._windowForDialogs(), null,
+                (_dlg, result) => {
+                    try {
+                        const folder = dialog.select_folder_finish(result);
+                        if (folder.get_path())
+                            entryPathChosen(folder.get_path());
+                    } catch {
+                        // Chooser cancelled or failed; keep the entry.
+                    }
+                });
+        });
+        chooseFileButton.connect('clicked', () => {
+            choosePopover.popdown();
+            const dialog = new Gtk.FileDialog({
+                title: 'Choose Sync File',
+                accept_label: 'Select',
+            });
+            dialog.open(this._windowForDialogs(), null, (_dlg, result) => {
+                try {
+                    const file = dialog.open_finish(result);
+                    if (file.get_path())
+                        entryPathChosen(file.get_path());
+                } catch {
+                    // Chooser cancelled or failed; keep the entry.
+                }
+            });
+        });
+
+        entry.connect('changed', () => {
+            applyButton.sensitive =
+                resolveSyncFilePath(entry.get_text()) !==
+                getConfiguredSyncPath();
+        });
+        entry.connect('activate', () => this._applySyncPath(entry.get_text()));
+        applyButton.connect('clicked', () => this._applySyncPath(entry.get_text()));
+        clearButton.connect('clicked', () => this._applySyncPath(''));
+
+        this._signalIds.push(settings.connect('changed::sync-file-path', () => {
+            this._refreshSyncRow();
+            this._refreshStorageDescription();
+            // The active store may have changed: counts/favorites lists
+            // read through loadStoreFile() follow it automatically.
+            this._rebuildFavoritesList();
+            this._refreshCounts();
+        }));
+
+        this._refreshSyncRow();
+    }
+
+    _refreshSyncRow() {
+        if (!this._syncFileRow)
+            return;
+        if (isSyncFileBlocked()) {
+            this._syncFileRow.subtitle = escapeMarkup(
+                'The sync file is unreadable — using built-in storage. ' +
+                'Fix or replace the file, then restart GNOME Shell/the ' +
+                'extension.');
+        } else if (getConfiguredSyncPath() !== '') {
+            this._syncFileRow.subtitle = escapeMarkup(
+                'All favorites, history and settings are stored in ' +
+                'this file. (After switching to an existing file, ' +
+                'restart GNOME Shell/the extension to apply it.)');
+        } else {
+            this._syncFileRow.subtitle = escapeMarkup(
+                'Not using a sync file — data is kept in the built-in ' +
+                'store.');
+        }
+        this._syncClearButton.visible = getConfiguredSyncPath() !== '';
+        if (!this._syncEntry.has_focus)
+            this._syncEntry.set_text(getConfiguredSyncPath());
+        this._syncApplyButton.sensitive =
+            resolveSyncFilePath(this._syncEntry.get_text()) !==
+            getConfiguredSyncPath();
+    }
+
+    _applySyncPath(entered) {
+        const settings = this._settings;
+        const target = resolveSyncFilePath(entered);
+        if (target === getConfiguredSyncPath())
+            return;
+
+        if (!target) {
+            showConfirmDialog(this._windowForDialogs(), {
+                heading: 'Stop Using the Sync File?',
+                body: 'Favorites, history and settings will be stored ' +
+                    'in the built-in location again. The sync file ' +
+                    'itself is left untouched, and changes made from ' +
+                    'now on will not be written to it.',
+                confirmLabel: 'Use Built-in Store',
+            }, () => {
+                settings.set_boolean('sync-file-switch-pending', false);
+                settings.set_string('sync-file-path', '');
+                this._refreshSyncRow();
+            });
+            return;
+        }
+
+        const probe = probeSyncFile(target);
+        if (probe.exists && !probe.valid) {
+            showErrorDialog(this._windowForDialogs(),
+                'Cannot Use This File',
+                `“${target}” is not a valid Clipboard Picker sync ` +
+                `file (${probe.error || 'invalid format'}). ` +
+                'Nothing was changed.');
+            return;
+        }
+
+        if (probe.exists) {
+            showConfirmDialog(this._windowForDialogs(), {
+                heading: 'Use This Sync File?',
+                body: `${probe.favoriteCount} favorite(s) and ` +
+                    `${probe.historyCount} history entr${probe.historyCount === 1 ? 'y' : 'ies'} ` +
+                    `are stored in “${target}”. Using it replaces the ` +
+                    'favorites, history and settings currently loaded ' +
+                    '(their copies in the old location are kept). ' +
+                    'GNOME Shell/the extension must restart to apply.',
+                confirmLabel: 'Use Sync File',
+            }, () => {
+                // Set the handshake before the path: while pending,
+                // storage falls back to the built-in store, so the
+                // still-running extension cannot overwrite the restore
+                // source. Cleared by the extension at startup.
+                settings.set_boolean('sync-file-switch-pending', true);
+                settings.set_string('sync-file-path', target);
+                this._refreshSyncRow();
+            });
+            return;
+        }
+
+        showConfirmDialog(this._windowForDialogs(), {
+            heading: 'Create Sync File?',
+            body: `“${target}” does not exist yet. It will be created ` +
+                'with your current favorites, history and settings.',
+            confirmLabel: 'Create',
+        }, () => {
+            try {
+                saveStoreFileAt(target, loadBuiltInStoreFile(),
+                    collectStoreSettingsSnapshot(settings));
+            } catch (e) {
+                console.error(`[clipboard-picker prefs] sync file create failed: ${e.message}`);
+                showErrorDialog(this._windowForDialogs(),
+                    'Could Not Create Sync File',
+                    `Could not create “${target}”: ${e.message}`);
+                return;
+            }
+            settings.set_boolean('sync-file-switch-pending', false);
+            settings.set_string('sync-file-path', target);
+            this._refreshSyncRow();
+        });
+    }
+
+    // Persist settings changes into the sync file's snapshot section
+    // (debounced). The running extension does the same; both writers
+    // use reload-modify-write and collect from the same GSettings, so
+    // they converge. No-op outside sync mode.
+    _connectSnapshotWriter() {
+        for (const key of SETTINGS_SNAPSHOT_KEYS) {
+            this._signalIds.push(this._settings.connect(`changed::${key}`, () => {
+                if (this._snapshotWriteTimeout)
+                    GLib.source_remove(this._snapshotWriteTimeout);
+                this._snapshotWriteTimeout = GLib.timeout_add(
+                    GLib.PRIORITY_DEFAULT, 500, () => {
+                        this._snapshotWriteTimeout = null;
+                        if (!isSyncFileMode())
+                            return GLib.SOURCE_REMOVE;
+                        try {
+                            updateStoreFile(() => true);
+                        } catch (e) {
+                            console.error(`[clipboard-picker prefs] sync settings write failed: ${e.message}`);
+                        }
+                        return GLib.SOURCE_REMOVE;
+                    });
+            }));
+        }
+    }
+
+    _refreshStorageDescription() {
+        if (!this._storageGroup)
+            return;
+        const warning = 'Anyone who can read the file as your user can ' +
+            'read it — disable history if you copy secrets.';
+        if (isSyncFileBlocked()) {
+            this._storageGroup.description = escapeMarkup(
+                `The configured sync file is unreadable, so the built-in ` +
+                `store at ${getStorePath()} is used instead (the sync ` +
+                `file is left untouched). ${warning}`);
+        } else if (isSyncFileMode()) {
+            this._storageGroup.description = escapeMarkup(
+                `Stored as plain text JSON in the sync file at ` +
+                `${getActiveStorePath()} (permissions 0600 where ` +
+                `supported). ${warning} Editing it while the extension ` +
+                'is running is not recommended — changes are overwritten ' +
+                'by the next recorded copy.');
+        } else {
+            this._storageGroup.description = escapeMarkup(
+                `Stored as plain text JSON at ${getStorePath()} ` +
+                `(permissions 0600). ${warning}`);
+        }
+    }
+
     _buildStorageGroup(page) {
         const group = new Adw.PreferencesGroup({
             title: 'Storage',
@@ -495,7 +818,9 @@ export default class ClipboardPickerPreferences extends ExtensionPreferences {
                 'directory as your user can read it — disable history ' +
                 'if you copy secrets.'),
         });
+        this._storageGroup = group;
         page.add(group);
+        this._refreshStorageDescription();
 
         this._countsRow = new Adw.ActionRow({
             title: 'Stored Entries',

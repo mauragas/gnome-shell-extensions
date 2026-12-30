@@ -38,6 +38,17 @@ from your favorites or your clipboard history instead of re-copying things.
   or 30 days), checked every few minutes and whenever the picker opens.
   Favorites are never deleted by automatic cleanup, and age cleanup can
   also be applied on demand with "Clean Old Entries Now".
+- **Sync file** — on the Preferences **Data** group you can store
+  favorites, history, and a settings snapshot in a single JSON file of
+  your choosing (e.g. in a synced folder) instead of the built-in store —
+  handy for backups and syncing between machines. Selecting a folder
+  uses `clipboard.json` inside it. Pointing it at an existing valid file
+  restores its favorites/history/settings after a Shell/extension
+  restart; pointing it at a new path creates the file from the current
+  data immediately; **Clear** stops using it (the file is left
+  untouched). After a reinstall, set the same path again to restore
+  everything. If the sync file becomes unreadable, the extension falls
+  back to the built-in store and never overwrites it.
 - **Privacy guards** — nothing is recorded while the screen is locked,
   empty text and items over 100 KB are skipped, identical text is
   deduplicated (moved to the top of history instead), and picking an
@@ -59,10 +70,20 @@ History and favorites live in a single JSON file at
 `~/.local/share/clipboard-picker/clipboard.json` (directory `0700`, file
 `0600`, written atomically). GNOME Shell and Preferences both
 reload-modify-write that file, so edits made in Preferences take effect
-in the picker immediately.
+in the picker immediately. Optionally (Preferences → **Data**), all of
+it plus a settings snapshot can live in a chosen sync file instead —
+the path itself stays in GSettings (`sync-file-path`) as the bootstrap
+pointer, so it can be set once after a reinstall to point at an
+existing backup. Settings are pushed from the sync file into GSettings
+at extension startup and written back when they change; while a switch
+to an existing sync file awaits a restart, or if the sync file is
+unreadable, the built-in store is used and the sync file is never
+overwritten.
 
 > **Privacy note:** the store file is plain text. Anyone able to read
-> your home directory as your user can read your copied text. If you
+> your home directory as your user can read your copied text. A sync
+> file placed in a synced/shared folder is likewise readable wherever
+> that folder is synced — keep that in mind if you copy secrets. If you
 > copy secrets (passwords, tokens), disable history in Preferences
 > (which also wipes existing history) or clear it from the panel menu.
 > Copies made while the screen is locked are never recorded, but beyond
@@ -139,6 +160,7 @@ gnome-extensions prefs clipboard-picker
 | Open Picker Shortcut   | `<Super>v`  | Shown in Preferences with a reset button; rebind with `gsettings` (below).  |
 | Favorites editor       | —           | Add/edit/label/reorder/delete favorites.                                    |
 | Clear History / Clear Favorites | —   | Delete stored history (favorites kept) or favorites (history kept).         |
+| Sync File (Data group) | Built-in store | Store favorites, history, and settings in one chosen JSON file (folder ⇒ `clipboard.json` inside it) for backup/sync. Existing files restore after a restart; new paths are seeded immediately; **Clear** reverts to the built-in store. Also settable via `gsettings set org.gnome.shell.extensions.clipboard-picker sync-file-path /path/to/folder`. |
 | Clear History on Startup (History Cleanup page) | Off | Delete all history each time the extension starts (reboot, login, or Shell restart). Takes effect at the next start; favorites kept. |
 | Delete Entries Older Than (History Cleanup page) | Never (0) | Delete history entries older than the chosen age, in hours or days (0–8760 hours), instead of keeping them until the limit evicts them. Shows how many entries are currently past the limit, with a “Clean Old Entries Now” button. |
 
