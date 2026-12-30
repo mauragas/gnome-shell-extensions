@@ -98,11 +98,11 @@ Prefer step 1 (menu **Remove**) over restoring the backup whenever possible, sin
 
 ## Preferences
 
-| Setting                | Default   | Description                                                     |
-| ---------------------- | --------- | --------------------------------------------------------------- |
-| Blocking Level         | `normal`  | Cumulative strictness (`essential` … `full`)                    |
-| Blocked Host Address   | `0.0.0.0` | Address assigned to every blocked entry (`0.0.0.0`, `127.0.0.1`, `::1`, or `::`) |
-| Concurrent Downloads   | `16`      | Parallel source fetches during an update (1–64)                 |
+| Setting              | Default   | Description                                                                      |
+|----------------------|-----------|----------------------------------------------------------------------------------|
+| Blocking Level       | `normal`  | Cumulative strictness (`essential` … `full`)                                     |
+| Blocked Host Address | `0.0.0.0` | Address assigned to every blocked entry (`0.0.0.0`, `127.0.0.1`, `::1`, or `::`) |
+| Concurrent Downloads | `16`      | Parallel source fetches during an update (1–64)                                  |
 
 ## CLI backend
 
@@ -112,14 +112,14 @@ Prefer step 1 (menu **Remove**) over restoring the backup whenever possible, sin
 python3 service/aggregator.py [options]
 ```
 
-| Option             | Default   | Description                                                     |
-| ------------------ | --------- | --------------------------------------------------------------- |
+| Option             | Default   | Description                                                                  |
+|--------------------|-----------|------------------------------------------------------------------------------|
 | `-i` / `--ip`      | `0.0.0.0` | Blocked address for every entry (one of `0.0.0.0`, `127.0.0.1`, `::1`, `::`) |
-| `-o` / `--output`  | `./hosts` | Output file path                                                |
-| `-t` / `--threads` | `16`      | Number of concurrent download threads                           |
-| `-l` / `--level`   | `normal`  | Blocking level (`essential`, `light`, `normal`, `hard`, `full`) |
-| `--dry-run`        |           | Parse all sources but skip writing the output file              |
-| `--list-sources`   |           | Print source URLs for the chosen level and exit                 |
+| `-o` / `--output`  | `./hosts` | Output file path                                                             |
+| `-t` / `--threads` | `16`      | Number of concurrent download threads                                        |
+| `-l` / `--level`   | `normal`  | Blocking level (`essential`, `light`, `normal`, `hard`, `full`)              |
+| `--dry-run`        |           | Parse all sources but skip writing the output file                           |
+| `--list-sources`   |           | Print source URLs for the chosen level and exit                              |
 
 Example — preview sources for the `full` level without downloading:
 

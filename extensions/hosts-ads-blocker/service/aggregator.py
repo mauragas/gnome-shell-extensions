@@ -337,6 +337,23 @@ def _excessive_failures(failed: int, total: int) -> bool:
     return total > 0 and failed * 2 > total
 
 
+def _write_hosts_file_atomically(output: Path, content: str) -> None:
+    """Write `content` to `output` via a uniquely named sibling temp file,
+    so an interrupted run (or a concurrent run) cannot leave a truncated
+    hosts file behind or collide with another run's temp file."""
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=output.parent,
+        prefix=f".{output.name}.", suffix=".tmp", delete=False)
+    tmp_path = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(content)
+        tmp_path.replace(output)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 async def _main() -> None:
     parser = argparse.ArgumentParser(
         description="Aggregate ad-blocking / tracker / malware hosts files.",
@@ -443,20 +460,11 @@ async def _main() -> None:
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    # Write atomically via an uniquely named sibling temp file so an
-    # interrupted run (or a concurrent run) cannot leave a truncated
-    # hosts file behind or collide with another run's temp file.
-    tmp = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=output.parent,
-        prefix=f".{output.name}.", suffix=".tmp", delete=False)
-    tmp_path = Path(tmp.name)
-    try:
-        with tmp:
-            tmp.write(header + "\n".join(sorted_hosts) + "\n")
-        tmp_path.replace(output)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    # Blocking file I/O runs in a worker thread so the event loop is not
+    # stalled while writing potentially megabytes of hosts entries.
+    await asyncio.to_thread(
+        _write_hosts_file_atomically, output,
+        header + "\n".join(sorted_hosts) + "\n")
     print(f"Written to {output.resolve()}  ({output.stat().st_size / 1024:.1f} KB)")
 
 

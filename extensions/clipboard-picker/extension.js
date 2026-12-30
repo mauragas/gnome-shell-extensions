@@ -128,31 +128,14 @@ export default class ClipboardPickerExtension extends Extension {
         this._syncPanelIcon();
     }
 
-    disable() {
-        // Invalidate any in-flight async clipboard reads.
-        this._captureSeq++;
+    _removeTimeoutField(field) {
+        if (this[field]) {
+            GLib.source_remove(this[field]);
+            this[field] = null;
+        }
+    }
 
-        if (this._captureTimeout) {
-            GLib.source_remove(this._captureTimeout);
-            this._captureTimeout = null;
-        }
-        if (this._pollTimeout) {
-            GLib.source_remove(this._pollTimeout);
-            this._pollTimeout = null;
-        }
-        if (this._cleanupTimeout) {
-            GLib.source_remove(this._cleanupTimeout);
-            this._cleanupTimeout = null;
-        }
-        if (this._pasteTimeout) {
-            GLib.source_remove(this._pasteTimeout);
-            this._pasteTimeout = null;
-        }
-        if (this._snapshotWriteTimeout) {
-            GLib.source_remove(this._snapshotWriteTimeout);
-            this._snapshotWriteTimeout = null;
-        }
-
+    _disconnectWatcher() {
         if (this._watcherSignalId !== null && this._watcherTarget) {
             try {
                 this._watcherTarget.disconnect(this._watcherSignalId);
@@ -162,23 +145,27 @@ export default class ClipboardPickerExtension extends Extension {
         }
         this._watcherSignalId = null;
         this._watcherTarget = null;
+    }
 
+    _disconnectSettingsSignals() {
         for (const id of this._settingsSignalIds ?? [])
             this._settings?.disconnect(id);
         this._settingsSignalIds = [];
+    }
 
-        if (this._keybindingRegistered) {
-            try {
-                Main.wm.removeKeybinding(OPEN_PICKER_KEY);
-            } catch (e) {
-                console.error(`[clipboard-picker] removeKeybinding failed: ${e.message}`);
-            }
-            this._keybindingRegistered = false;
+    _removePickerKeybinding() {
+        if (!this._keybindingRegistered)
+            return;
+
+        try {
+            Main.wm.removeKeybinding(OPEN_PICKER_KEY);
+        } catch (e) {
+            console.error(`[clipboard-picker] removeKeybinding failed: ${e.message}`);
         }
+        this._keybindingRegistered = false;
+    }
 
-        this._picker?.destroy();
-        this._picker = null;
-
+    _teardownIndicator() {
         if (this._indicatorMenuOpenId !== null && this._indicator) {
             try {
                 this._indicator.menu.disconnect(this._indicatorMenuOpenId);
@@ -190,6 +177,30 @@ export default class ClipboardPickerExtension extends Extension {
         this._indicator?.destroy();
         this._indicator = null;
         this._indicatorIcon = null;
+    }
+
+    disable() {
+        // Invalidate any in-flight async clipboard reads.
+        this._captureSeq++;
+
+        const timeoutFields = [
+            '_captureTimeout',
+            '_pollTimeout',
+            '_cleanupTimeout',
+            '_pasteTimeout',
+            '_snapshotWriteTimeout',
+        ];
+        for (const field of timeoutFields)
+            this._removeTimeoutField(field);
+
+        this._disconnectWatcher();
+        this._disconnectSettingsSignals();
+        this._removePickerKeybinding();
+
+        this._picker?.destroy();
+        this._picker = null;
+
+        this._teardownIndicator();
 
         // Store writes are synchronous reload-modify-write; the only
         // debounced write (sync-file settings snapshot) was removed
@@ -498,7 +509,7 @@ export default class ClipboardPickerExtension extends Extension {
                 return outcome.added ? outcome : false;
             });
             this._store = state;
-            if (result && result.added)
+            if (result?.added)
                 this._picker?.refreshState?.(state);
         } catch (e) {
             console.error(`[clipboard-picker] failed to record clipboard: ${e.message}`);
@@ -558,7 +569,7 @@ export default class ClipboardPickerExtension extends Extension {
 
     _tryVirtualKeyboardPaste() {
         const VirtualKeyboard = Meta.VirtualKeyboard;
-        if (typeof VirtualKeyboard === 'undefined')
+        if (VirtualKeyboard === undefined)
             return false;
         try {
             const session = typeof VirtualKeyboard.new_session === 'function'
@@ -611,8 +622,7 @@ export default class ClipboardPickerExtension extends Extension {
             typeof Meta.is_wayland_compositor === 'function'
                 ? Meta.is_wayland_compositor()
                 : true;
-        const hasVirtualKeyboard =
-            typeof Meta.VirtualKeyboard !== 'undefined';
+        const hasVirtualKeyboard = Meta.VirtualKeyboard !== undefined;
         const hasXdotool = GLib.find_program_in_path('xdotool') !== null;
 
         let remedy;

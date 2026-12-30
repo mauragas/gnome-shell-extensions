@@ -14,14 +14,14 @@ export function parseModeId(modeId) {
     if (typeof modeId !== 'string')
         return null;
 
-    const match = modeId.match(/^(\d+)x(\d+)@([\d.]+)$/);
+    const match = /^(\d+)x(\d+)@([\d.]+)$/.exec(modeId);
     if (!match)
         return null;
 
     return {
-        width: parseInt(match[1], 10),
-        height: parseInt(match[2], 10),
-        rate: parseFloat(match[3]),
+        width: Number.parseInt(match[1], 10),
+        height: Number.parseInt(match[2], 10),
+        rate: Number.parseFloat(match[3]),
     };
 }
 
@@ -83,12 +83,18 @@ export function rectSizeForMode(mode, transform, scale, layoutMode) {
 }
 
 function modeListFor(stateMonitor) {
-    const modes = Array.isArray(stateMonitor.modes) && stateMonitor.modes.length > 0
-        ? stateMonitor.modes
-        : (Array.isArray(stateMonitor.allModeIds)
-            ? stateMonitor.allModeIds
-            : (stateMonitor.mode ? [stateMonitor.mode] : []))
-            .map(id => ({...parseModeId(id), id}));
+    let modes;
+    if (Array.isArray(stateMonitor.modes) && stateMonitor.modes.length > 0) {
+        modes = stateMonitor.modes;
+    } else {
+        let modeIds = [];
+        if (Array.isArray(stateMonitor.allModeIds))
+            modeIds = stateMonitor.allModeIds;
+        else if (stateMonitor.mode)
+            modeIds = [stateMonitor.mode];
+
+        modes = modeIds.map(id => ({...parseModeId(id), id}));
+    }
 
     // Drop modes without a usable size so callers never plan against them.
     return modes.filter(mode =>
@@ -158,9 +164,11 @@ function findModeByAspect(modes, width, height) {
 
     const scaleUp = candidates.filter(mode => isScaleUpRatio(mode.width / width));
     const notLarger = candidates.filter(mode => mode.width * mode.height <= targetArea);
-    const pool = scaleUp.length > 0
-        ? scaleUp
-        : (notLarger.length > 0 ? notLarger : candidates);
+    let pool = candidates;
+    if (notLarger.length > 0)
+        pool = notLarger;
+    if (scaleUp.length > 0)
+        pool = scaleUp;
 
     return pool
         .slice()

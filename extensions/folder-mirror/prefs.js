@@ -61,7 +61,7 @@ function createStringDropdown(values, labelsByValue) {
 
 function setDropdownValue(dropdown, value) {
     const index = dropdown._values.indexOf(value);
-    dropdown.set_selected(index >= 0 ? index : 0);
+    dropdown.set_selected(Math.max(index, 0));
 }
 
 function getDropdownValue(dropdown) {

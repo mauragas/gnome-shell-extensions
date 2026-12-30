@@ -29,7 +29,7 @@ export const DEFAULT_HISTORY_LIMIT = 100;
 export const HISTORY_MAX_AGE_DISABLED_HOURS = 0;
 export const MAX_HISTORY_MAX_AGE_HOURS = 8760; // 365 days
 export const DEFAULT_HISTORY_MAX_AGE_HOURS = HISTORY_MAX_AGE_DISABLED_HOURS;
-export const MS_PER_HOUR = 3600_000;
+export const MS_PER_HOUR = 3_600_000;
 export const HOURS_PER_DAY = 24;
 
 let idCounter = 0;

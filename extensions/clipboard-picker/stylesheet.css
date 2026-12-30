@@ -1,4 +1,7 @@
 /* Clipboard Picker */
+/* Clipboard Picker — GNOME Shell (St) CSS: `spacing`, `selected-color`
+   and `selection-background-color` are St properties, and the
+   translucent white text sits on the dark .cp-panel background. */
 
 .cp-panel-icon-disabled {
     color: rgba(255, 255, 255, 0.38);

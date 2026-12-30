@@ -62,19 +62,19 @@ This strategy is exact and reboot-safe when monitors expose distinct labels. If 
 
 ## Files
 
-| File                    | Description                              |
-| ----------------------- | ---------------------------------------- |
-| `extension.js`          | Panel menu, device switching, auto-apply |
-| `selection.js`          | Device selection handling and menu labels |
+| File                    | Description                                         |
+|-------------------------|-----------------------------------------------------|
+| `extension.js`          | Panel menu, device switching, auto-apply            |
+| `selection.js`          | Device selection handling and menu labels           |
 | `shared.js`             | Monitor/ALSA/PipeWire metadata, WirePlumber helpers |
-| `shared-pure.js`        | Pure parsing and config helpers          |
-| `device-key.js`         | Shared device-key parsing and formatting |
-| `prefs.js`              | GTK4/Adwaita preferences window          |
-| `verify-gnome-smoke.sh` | Current-session GNOME smoke verifier     |
-| `stylesheet.css`        | Menu styling                             |
-| `metadata.json`         | Extension identity and metadata          |
-| `install.sh`            | Symlink installer + schema compiler      |
-| `schemas/*.gschema.xml` | GSettings schema                         |
+| `shared-pure.js`        | Pure parsing and config helpers                     |
+| `device-key.js`         | Shared device-key parsing and formatting            |
+| `prefs.js`              | GTK4/Adwaita preferences window                     |
+| `verify-gnome-smoke.sh` | Current-session GNOME smoke verifier                |
+| `stylesheet.css`        | Menu styling                                        |
+| `metadata.json`         | Extension identity and metadata                     |
+| `install.sh`            | Symlink installer + schema compiler                 |
+| `schemas/*.gschema.xml` | GSettings schema                                    |
 
 ## Install
 

@@ -51,7 +51,7 @@ export default class HostsAdsBlockerExtension extends Extension {
                 if (!isOpen || !this._indicator)
                     return;
 
-                this._refreshStatus();
+                void this._refreshStatus();
                 this._buildMenu();
             }
         );
@@ -62,7 +62,7 @@ export default class HostsAdsBlockerExtension extends Extension {
             this._settings.connect('changed::threads', () => this._buildMenu()),
         ];
 
-        this._refreshStatus();
+        void this._refreshStatus();
     }
 
     disable() {

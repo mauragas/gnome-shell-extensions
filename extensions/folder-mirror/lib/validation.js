@@ -117,8 +117,13 @@ export function normalizePath(value) {
     if (!trimmed)
         return '';
 
-    if (trimmed.length > 1 && trimmed.endsWith('/'))
-        return trimmed.replace(/\/+$/, '');
+    if (trimmed.length > 1 && trimmed.endsWith('/')) {
+        // Strip trailing slashes without a `\ /+$` regex (backtracking).
+        let end = trimmed.length;
+        while (end > 0 && trimmed[end - 1] === '/')
+            end--;
+        return trimmed.slice(0, end);
+    }
 
     return trimmed;
 }

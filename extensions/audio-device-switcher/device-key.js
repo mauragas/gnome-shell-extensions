@@ -125,11 +125,16 @@ export function isLegacyPortBasedKey(storedKey, direction) {
         return false;
 
     const outputPortPattern = /^\[(?:out|output)\]\s*(?:hdmi|displayport|dp)\s*\d+$/i;
-    const inputPortPattern = /^\[(?:in|input)\]\s*.+$/i;
+    if (direction === 'output')
+        return outputPortPattern.test(port);
 
-    return direction === 'output'
-        ? outputPortPattern.test(port)
-        : inputPortPattern.test(port);
+    // Input ports accept any label after the bracket, provided something
+    // follows it (`port` is trimmed above, so a non-empty remainder is
+    // equivalent to the old `\s*.+` tail without the backtracking regex).
+    const lowerPort = port.toLowerCase();
+    const inputPrefix = lowerPort.startsWith('[input]') ? '[input]'
+        : lowerPort.startsWith('[in]') ? '[in]' : null;
+    return inputPrefix !== null && lowerPort.slice(inputPrefix.length).trim() !== '';
 }
 
 export function humanizeToken(token) {

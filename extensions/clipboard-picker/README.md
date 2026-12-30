@@ -152,17 +152,17 @@ Open preferences via the panel menu or:
 gnome-extensions prefs clipboard-picker
 ```
 
-| Setting                | Default     | Description                                                                 |
-| ---------------------- | ----------- | --------------------------------------------------------------------------- |
-| Record Clipboard History | On        | Record copied text. Turning off stops recording and wipes stored history. |
-| Show Panel Icon        | On          | Show the clipboard icon in the top bar.                                     |
-| History Limit          | 100         | 10–500 entries; oldest non-favorite entries are evicted first.              |
-| Open Picker Shortcut   | `<Super>v`  | Shown in Preferences with a reset button; rebind with `gsettings` (below).  |
-| Favorites editor       | —           | Add/edit/label/reorder/delete favorites.                                    |
-| Clear History / Clear Favorites | —   | Delete stored history (favorites kept) or favorites (history kept).         |
-| Sync File (Data group) | Built-in store | Store favorites, history, and settings in one chosen JSON file (folder ⇒ `clipboard.json` inside it) for backup/sync. Existing files restore after a restart; new paths are seeded immediately; **Clear** reverts to the built-in store. Also settable via `gsettings set org.gnome.shell.extensions.clipboard-picker sync-file-path /path/to/folder`. |
-| Clear History on Startup (History Cleanup page) | Off | Delete all history each time the extension starts (reboot, login, or Shell restart). Takes effect at the next start; favorites kept. |
-| Delete Entries Older Than (History Cleanup page) | Never (0) | Delete history entries older than the chosen age, in hours or days (0–8760 hours), instead of keeping them until the limit evicts them. Shows how many entries are currently past the limit, with a “Clean Old Entries Now” button. |
+| Setting                         | Default        | Description                                                                                                                                   |
+|---------------------------------|----------------|-----------------------------------------------------------------------------------------------------------------------------------------------|
+| Record Clipboard History        | On             | Record copied text. Turning off stops recording and wipes stored history.                                                                     |
+| Show Panel Icon                 | On             | Show the clipboard icon in the top bar.                                                                                                       |
+| History Limit                   | 100            | 10–500 entries; oldest non-favorite entries are evicted first.                                                                                |
+| Open Picker Shortcut            | `<Super>v`     | Shown in Preferences with a reset button; rebind with `gsettings` (below).                                                                    |
+| Favorites editor                | —              | Add/edit/label/reorder/delete favorites.                                                                                                      |
+| Clear History / Clear Favorites | —              | Delete stored history (favorites kept) or favorites (history kept).                                                                           |
+| Sync File (Data group)          | Built-in store | Favorites, history, and settings in one JSON file for backup/sync (folder ⇒ `clipboard.json` inside). Existing files restore after a restart. |
+| Clear History on Startup        | Off            | History Cleanup page: delete all history at each extension start; favorites kept.                                                             |
+| Delete Entries Older Than       | Never (0)      | History Cleanup page: delete entries older than the chosen age (0–8760 hours) instead of keeping them until the limit evicts them.            |
 
 Preferences can be opened from the gear button (or `Ctrl+,`) in the
 picker popup, from the panel icon's right-click menu, or with
@@ -172,6 +172,7 @@ directly:
 ```bash
 gsettings set org.gnome.shell.extensions.clipboard-picker history-max-age-hours 168  # 7 days; 0 = never
 gsettings set org.gnome.shell.extensions.clipboard-picker clear-history-on-startup true
+gsettings set org.gnome.shell.extensions.clipboard-picker sync-file-path /path/to/folder
 ```
 
 Rebind the shortcut (check GNOME Settings → Keyboard → Keyboard

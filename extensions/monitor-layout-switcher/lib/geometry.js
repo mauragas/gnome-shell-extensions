@@ -248,6 +248,36 @@ function clampPerpendicular(value, size, reference, referenceSize) {
  * primary monitor, snapping each neighbour against the edge it shared in the
  * saved layout.
  */
+function snapNeighborRect(currentRect, savedCurrent, savedNeighbor, size, neighborIndex) {
+    const dx = (savedNeighbor.x + savedNeighbor.width / 2) -
+        (savedCurrent.x + savedCurrent.width / 2);
+    const dy = (savedNeighbor.y + savedNeighbor.height / 2) -
+        (savedCurrent.y + savedCurrent.height / 2);
+
+    let x;
+    let y;
+
+    if (Math.abs(dx) >= Math.abs(dy)) {
+        x = dx >= 0 ? currentRect.x + currentRect.width : currentRect.x - size.width;
+        y = clampPerpendicular(
+            currentRect.y + (savedNeighbor.y - savedCurrent.y),
+            size.height, currentRect.y, currentRect.height);
+    } else {
+        y = dy >= 0 ? currentRect.y + currentRect.height : currentRect.y - size.height;
+        x = clampPerpendicular(
+            currentRect.x + (savedNeighbor.x - savedCurrent.x),
+            size.width, currentRect.x, currentRect.width);
+    }
+
+    return {
+        x,
+        y,
+        width: size.width,
+        height: size.height,
+        index: neighborIndex,
+    };
+}
+
 function bfsPlacement(entries, savedRects, primaryIndex) {
     const adjacency = buildAdjacency(savedRects);
     const placed = new Map();
@@ -271,35 +301,9 @@ function bfsPlacement(entries, savedRects, primaryIndex) {
             if (placed.has(neighborIndex))
                 continue;
 
-            const savedNeighbor = savedRects[neighborIndex];
             const size = entries[neighborIndex].size;
-            const dx = (savedNeighbor.x + savedNeighbor.width / 2) -
-                (savedCurrent.x + savedCurrent.width / 2);
-            const dy = (savedNeighbor.y + savedNeighbor.height / 2) -
-                (savedCurrent.y + savedCurrent.height / 2);
-
-            let x;
-            let y;
-
-            if (Math.abs(dx) >= Math.abs(dy)) {
-                x = dx >= 0 ? currentRect.x + currentRect.width : currentRect.x - size.width;
-                y = clampPerpendicular(
-                    currentRect.y + (savedNeighbor.y - savedCurrent.y),
-                    size.height, currentRect.y, currentRect.height);
-            } else {
-                y = dy >= 0 ? currentRect.y + currentRect.height : currentRect.y - size.height;
-                x = clampPerpendicular(
-                    currentRect.x + (savedNeighbor.x - savedCurrent.x),
-                    size.width, currentRect.x, currentRect.width);
-            }
-
-            placed.set(neighborIndex, {
-                x,
-                y,
-                width: size.width,
-                height: size.height,
-                index: neighborIndex,
-            });
+            placed.set(neighborIndex, snapNeighborRect(
+                currentRect, savedCurrent, savedRects[neighborIndex], size, neighborIndex));
             queue.push(neighborIndex);
         }
     }
@@ -311,54 +315,66 @@ function bfsPlacement(entries, savedRects, primaryIndex) {
  * Push overlapping monitors away from the primary monitor.
  * `placed` is mutated and returned.
  */
+function centerDistance(a, b) {
+    return Math.hypot(
+        (a.x + a.width / 2) - (b.x + b.width / 2),
+        (a.y + a.height / 2) - (b.y + b.height / 2));
+}
+
+function overlapAmounts(a, b) {
+    return {
+        overlapX: Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x),
+        overlapY: Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y),
+    };
+}
+
+function chooseMover(rectA, rectB, primary, primaryIndex) {
+    let mover = centerDistance(rectB, primary) >= centerDistance(rectA, primary)
+        ? rectB
+        : rectA;
+    let other = mover === rectB ? rectA : rectB;
+
+    // The primary monitor never moves; push the other one instead.
+    if (mover.index === primaryIndex)
+        [mover, other] = [other, mover];
+
+    return {mover, other};
+}
+
+function pushApart(mover, other, overlapX, overlapY) {
+    if (overlapX <= overlapY) {
+        const direction = (mover.x + mover.width / 2) >=
+            (other.x + other.width / 2) ? 1 : -1;
+        mover.x += direction * (overlapX + 1);
+    } else {
+        const direction = (mover.y + mover.height / 2) >=
+            (other.y + other.height / 2) ? 1 : -1;
+        mover.y += direction * (overlapY + 1);
+    }
+}
+
+function pushFirstOverlappingPair(rects, primary, primaryIndex) {
+    for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+            if (!rectanglesOverlap(rects[i], rects[j]))
+                continue;
+
+            const {overlapX, overlapY} = overlapAmounts(rects[i], rects[j]);
+            const {mover, other} = chooseMover(rects[i], rects[j], primary, primaryIndex);
+            pushApart(mover, other, overlapX, overlapY);
+            return true;
+        }
+    }
+
+    return false;
+}
+
 function deoverlapPlacement(placed, primaryIndex, count) {
     const rects = placedToArray(placed, count);
     const primary = rects[primaryIndex] ?? rects[0];
 
-    const distanceFromPrimary = rect =>
-        Math.hypot(
-            (rect.x + rect.width / 2) - (primary.x + primary.width / 2),
-            (rect.y + rect.height / 2) - (primary.y + primary.height / 2));
-
     for (let iteration = 0; iteration < MAX_DEOVERLAP_ITERATIONS; iteration++) {
-        let moved = false;
-
-        for (let i = 0; i < rects.length && !moved; i++) {
-            for (let j = i + 1; j < rects.length && !moved; j++) {
-                if (!rectanglesOverlap(rects[i], rects[j]))
-                    continue;
-
-                const overlapX = Math.min(
-                    rects[i].x + rects[i].width, rects[j].x + rects[j].width) -
-                    Math.max(rects[i].x, rects[j].x);
-                const overlapY = Math.min(
-                    rects[i].y + rects[i].height, rects[j].y + rects[j].height) -
-                    Math.max(rects[i].y, rects[j].y);
-
-                let mover = distanceFromPrimary(rects[j]) >= distanceFromPrimary(rects[i])
-                    ? rects[j]
-                    : rects[i];
-                let other = mover === rects[j] ? rects[i] : rects[j];
-
-                // The primary monitor never moves; push the other one instead.
-                if (mover.index === primaryIndex)
-                    [mover, other] = [other, mover];
-
-                if (overlapX <= overlapY) {
-                    const direction = (mover.x + mover.width / 2) >=
-                        (other.x + other.width / 2) ? 1 : -1;
-                    mover.x += direction * (overlapX + 1);
-                } else {
-                    const direction = (mover.y + mover.height / 2) >=
-                        (other.y + other.height / 2) ? 1 : -1;
-                    mover.y += direction * (overlapY + 1);
-                }
-
-                moved = true;
-            }
-        }
-
-        if (!moved)
+        if (!pushFirstOverlappingPair(rects, primary, primaryIndex))
             break;
     }
 
@@ -369,25 +385,51 @@ function deoverlapPlacement(placed, primaryIndex, count) {
  * Close small gaps between monitors that were adjacent in the saved layout,
  * without creating new overlaps.
  */
+function tryMoveRect(rects, rect, dx, dy) {
+    if (dx === 0 && dy === 0)
+        return false;
+
+    const candidate = translateRect(rect, dx, dy);
+    const collides = rects.some(other =>
+        other !== rect && rectanglesOverlap(candidate, other));
+
+    if (collides)
+        return false;
+
+    rect.x = candidate.x;
+    rect.y = candidate.y;
+    return true;
+}
+
+function snapHorizontalPair(rects, a, b, savedA, savedB, toleranceX) {
+    // Horizontal neighbour in the saved layout.
+    if (savedA.x + savedA.width === savedB.x) {
+        const gap = b.x - (a.x + a.width);
+        if (gap >= 0 && gap <= toleranceX)
+            tryMoveRect(rects, b, -gap, 0);
+    } else if (savedB.x + savedB.width === savedA.x) {
+        const gap = a.x - (b.x + b.width);
+        if (gap >= 0 && gap <= toleranceX)
+            tryMoveRect(rects, a, -gap, 0);
+    }
+}
+
+function snapVerticalPair(rects, a, b, savedA, savedB, toleranceY) {
+    // Vertical neighbour in the saved layout.
+    if (savedA.y + savedA.height === savedB.y) {
+        const gap = b.y - (a.y + a.height);
+        if (gap >= 0 && gap <= toleranceY)
+            tryMoveRect(rects, b, 0, -gap);
+    } else if (savedB.y + savedB.height === savedA.y) {
+        const gap = a.y - (b.y + b.height);
+        if (gap >= 0 && gap <= toleranceY)
+            tryMoveRect(rects, a, 0, -gap);
+    }
+}
+
 function snapPlacement(placed, savedRects) {
     const rects = placedToArray(placed, savedRects.length);
     const adjacency = buildAdjacency(savedRects);
-
-    const tryMove = (rect, dx, dy) => {
-        if (dx === 0 && dy === 0)
-            return false;
-
-        const candidate = translateRect(rect, dx, dy);
-        const collides = rects.some(other =>
-            other !== rect && rectanglesOverlap(candidate, other));
-
-        if (collides)
-            return false;
-
-        rect.x = candidate.x;
-        rect.y = candidate.y;
-        return true;
-    };
 
     for (let i = 0; i < savedRects.length; i++) {
         for (const neighborIndex of adjacency[i]) {
@@ -403,27 +445,8 @@ function snapPlacement(placed, savedRects) {
             const toleranceY = Math.max(1, Math.round(
                 Math.min(a.height, b.height) * SNAP_TOLERANCE_RATIO));
 
-            // Horizontal neighbour in the saved layout.
-            if (savedA.x + savedA.width === savedB.x) {
-                const gap = b.x - (a.x + a.width);
-                if (gap >= 0 && gap <= toleranceX)
-                    tryMove(b, -gap, 0);
-            } else if (savedB.x + savedB.width === savedA.x) {
-                const gap = a.x - (b.x + b.width);
-                if (gap >= 0 && gap <= toleranceX)
-                    tryMove(a, -gap, 0);
-            }
-
-            // Vertical neighbour in the saved layout.
-            if (savedA.y + savedA.height === savedB.y) {
-                const gap = b.y - (a.y + a.height);
-                if (gap >= 0 && gap <= toleranceY)
-                    tryMove(b, 0, -gap);
-            } else if (savedB.y + savedB.height === savedA.y) {
-                const gap = a.y - (b.y + b.height);
-                if (gap >= 0 && gap <= toleranceY)
-                    tryMove(a, 0, -gap);
-            }
+            snapHorizontalPair(rects, a, b, savedA, savedB, toleranceX);
+            snapVerticalPair(rects, a, b, savedA, savedB, toleranceY);
         }
     }
 
@@ -447,7 +470,7 @@ function rowPlacement(entries, savedRects) {
     const rows = [];
 
     for (const item of order) {
-        const row = rows[rows.length - 1];
+        const row = rows.at(-1);
         if (!row) {
             rows.push([item]);
             continue;
@@ -548,7 +571,12 @@ function placementToRects(placed, count) {
 }
 
 function isPlacementValid(rects) {
-    if (rects.some(rect => !rect || !(rect.width > 0) || !(rect.height > 0)))
+    // `Number.isFinite` keeps NaN dimensions invalid, which a plain
+    // `<= 0` comparison would let through.
+    const hasInvalidSize = rect => !rect ||
+        !Number.isFinite(rect.width) || !Number.isFinite(rect.height) ||
+        rect.width <= 0 || rect.height <= 0;
+    if (rects.some(hasInvalidSize))
         return false;
 
     for (let i = 0; i < rects.length; i++) {

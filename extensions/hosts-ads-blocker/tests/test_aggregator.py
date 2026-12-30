@@ -44,7 +44,7 @@ class TestLevelsAndSources(unittest.TestCase):
         previous = set()
         for level in agg.LEVELS:
             current = set(agg.get_sources(level))
-            self.assertTrue(previous < current, level)
+            self.assertLess(previous, current, level)
             previous = current
 
     def test_no_duplicate_sources_and_order_preserved(self):

@@ -1,7 +1,12 @@
 import {execFileSync} from 'node:child_process';
 
 function runWpctl(args) {
-    return execFileSync('wpctl', args, {encoding: 'utf8'});
+    // Pin PATH to fixed system directories instead of inheriting a
+    // potentially writable/relative PATH from the environment.
+    return execFileSync('wpctl', args, {
+        encoding: 'utf8',
+        env: {...process.env, PATH: '/usr/bin:/bin'},
+    });
 }
 
 function escapeRegExp(value) {
@@ -37,16 +42,17 @@ function parseStatusEntries(output, sectionName) {
         if (currentSection !== sectionName)
             continue;
 
-        const entryMatch = line.match(
-            /^\s*│\s*(\*)?\s*(\d+)\.\s+(.+?)(?:\s+\[vol:[^\]]+\])?\s*$/u
-        );
+        // Greedy capture of the name, then strip a trailing "[vol: …]"
+        // suffix; the earlier non-greedy group plus optional suffix and
+        // trailing `\s*` backtracked heavily on long device names.
+        const entryMatch = line.match(/^\s*│\s*(\*)?\s*(\d+)\.\s+(.+)$/u);
         if (!entryMatch)
             continue;
 
         entries.push({
             id: Number.parseInt(entryMatch[2], 10),
             isDefault: !!entryMatch[1],
-            listedName: entryMatch[3].trim(),
+            listedName: entryMatch[3].replace(/\s+\[vol:[^\]]+\]\s*$/u, '').trim(),
         });
     }
 

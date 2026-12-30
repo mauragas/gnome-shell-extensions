@@ -42,7 +42,9 @@ const pkexecSubprocesses = new Set();
 
 /** Terminate in-flight non-pkexec subprocesses, if any (see above). */
 export function terminateActiveSubprocesses() {
-    for (const proc of [...activeSubprocesses]) {
+    // force_exit() completions are delivered asynchronously, so nothing
+    // mutates the set synchronously while iterating it.
+    for (const proc of activeSubprocesses) {
         try {
             proc.force_exit();
         } catch {
@@ -89,7 +91,7 @@ export function runCommandAsync(argv) {
 }
 
 function exitError(commandLabel, {exitCode, stderr}) {
-    const detail = (stderr ?? '').trim().split('\n').filter(Boolean).pop() ?? '';
+    const detail = (stderr ?? '').trim().split('\n').findLast(Boolean) ?? '';
     const suffix = detail ? `: ${detail}` : '';
     return new Error(`${commandLabel} failed (exit ${exitCode})${suffix}`);
 }

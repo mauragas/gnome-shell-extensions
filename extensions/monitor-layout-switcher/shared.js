@@ -1,5 +1,4 @@
 import GLib from 'gi://GLib';
-import Gio from 'gi://Gio';
 
 import {
     LAYOUT_MODE_LOGICAL,
@@ -163,58 +162,64 @@ function parseModes(modesVariant) {
     return modes;
 }
 
+function parseSingleMonitor(mon, connLogical) {
+    const ident = mon.get_child_value(0);
+    const modesVariant = mon.get_child_value(1);
+    const mprops = mon.get_child_value(2);
+
+    const connector = ident.get_child_value(0).get_string()[0];
+    const vendor = ident.get_child_value(1).get_string()[0];
+    const product = ident.get_child_value(2).get_string()[0];
+    const serial = ident.get_child_value(3).get_string()[0];
+
+    let isBuiltin = false;
+    const builtinVal = variantLookup(mprops, 'is-builtin');
+    if (builtinVal !== null)
+        isBuiltin = builtinVal.get_boolean();
+
+    const modes = parseModes(modesVariant);
+    const allModeIds = modes.map(mode => mode.id);
+
+    let currentMode = null, preferredMode = null;
+    for (const mode of modes) {
+        if (mode.isCurrent) currentMode = mode.id;
+        if (mode.isPreferred) preferredMode = mode.id;
+    }
+
+    const bestMode = currentMode ?? preferredMode ?? allModeIds[0] ?? null;
+    const inLogical = connLogical.has(connector);
+    const logInfo = connLogical.get(connector);
+
+    return {
+        connector,
+        vendor,
+        product,
+        // `model` is kept for backwards compatibility with older callers.
+        model: product,
+        serial,
+        isBuiltin,
+        mode: bestMode,
+        transform: logInfo ? logInfo.transform : 0,
+        scale: logInfo ? logInfo.scale : 1.0,
+        active: inLogical,
+        isPrimary: logInfo ? logInfo.isPrimary : false,
+        x: logInfo ? logInfo.x : 0,
+        y: logInfo ? logInfo.y : 0,
+        allModeIds,
+        modes,
+    };
+}
+
 export function parseMonitors(monitorsVariant, connLogical) {
     const monitors = [];
     let activeExternals = 0;
 
     for (let i = 0; i < monitorsVariant.n_children(); i++) {
-        const mon = monitorsVariant.get_child_value(i);
-        const ident = mon.get_child_value(0);
-        const modesVariant = mon.get_child_value(1);
-        const mprops = mon.get_child_value(2);
-
-        const connector = ident.get_child_value(0).get_string()[0];
-        const vendor = ident.get_child_value(1).get_string()[0];
-        const product = ident.get_child_value(2).get_string()[0];
-        const serial = ident.get_child_value(3).get_string()[0];
-
-        let isBuiltin = false;
-        const builtinVal = variantLookup(mprops, 'is-builtin');
-        if (builtinVal !== null)
-            isBuiltin = builtinVal.get_boolean();
-
-        const modes = parseModes(modesVariant);
-        const allModeIds = modes.map(mode => mode.id);
-
-        let currentMode = null, preferredMode = null;
-        for (const mode of modes) {
-            if (mode.isCurrent) currentMode = mode.id;
-            if (mode.isPreferred) preferredMode = mode.id;
-        }
-
-        const bestMode = currentMode ?? preferredMode ?? allModeIds[0] ?? null;
-        const inLogical = connLogical.has(connector);
-        if (!isBuiltin && inLogical) activeExternals++;
-
-        const logInfo = connLogical.get(connector);
-        monitors.push({
-            connector,
-            vendor,
-            product,
-            // `model` is kept for backwards compatibility with older callers.
-            model: product,
-            serial,
-            isBuiltin,
-            mode: bestMode,
-            transform: logInfo ? logInfo.transform : 0,
-            scale: logInfo ? logInfo.scale : 1.0,
-            active: inLogical,
-            isPrimary: logInfo ? logInfo.isPrimary : false,
-            x: logInfo ? logInfo.x : 0,
-            y: logInfo ? logInfo.y : 0,
-            allModeIds,
-            modes,
-        });
+        const monitor = parseSingleMonitor(
+            monitorsVariant.get_child_value(i), connLogical);
+        if (!monitor.isBuiltin && monitor.active)
+            activeExternals++;
+        monitors.push(monitor);
     }
 
     return {monitors, activeExternals};

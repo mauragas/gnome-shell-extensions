@@ -1,0 +1,21 @@
+{
+    // All stylesheets in this workspace are GNOME Shell (St) CSS, not web
+    // CSS. St supports properties such as `spacing`, `icon-size`,
+    // `selected-color` and `selection-background-color`, type selectors
+    // such as `StIcon`/`StLabel`, and translucent white text that sits on
+    // the dark shell popup/panel backgrounds. Web-CSS checkers do not
+    // model that dialect, so the corresponding rules are disabled here
+    // rather than removing layout-critical declarations.
+    "css.lint.unknownProperties": "ignore",
+    "sonarlint.rules": {
+        "css:S4654": {
+            "level": "off"
+        },
+        "css:S4670": {
+            "level": "off"
+        },
+        "css:S7924": {
+            "level": "off"
+        }
+    }
+}

@@ -32,23 +32,7 @@ function planError(code, message, monitors = []) {
     return {ok: false, code, message, monitors};
 }
 
-/**
- * Local mirror of Mutter's `meta_verify_logical_monitor_config_list()`.
- */
-export function validatePlan(plan, caps) {
-    const resolvedCaps = caps ?? capabilitiesOf({});
-    const monitors = Array.isArray(plan?.monitors) ? plan.monitors : [];
-
-    if (monitors.length === 0)
-        return planError(ERROR_CODES.EMPTY_LAYOUT, 'Layout has no monitors');
-
-    const rects = monitors.map(monitor => ({
-        x: monitor.x,
-        y: monitor.y,
-        width: monitor.size.width,
-        height: monitor.size.height,
-    }));
-
+function checkUsableSizes(rects) {
     for (const rect of rects) {
         if (rect.width <= 0 || rect.height <= 0) {
             return planError(ERROR_CODES.MODE_SIZE_MISMATCH,
@@ -56,6 +40,10 @@ export function validatePlan(plan, caps) {
         }
     }
 
+    return null;
+}
+
+function checkPrimaryCount(monitors) {
     const primaryCount = monitors.filter(monitor => monitor.isPrimary).length;
     if (primaryCount === 0)
         return planError(ERROR_CODES.NO_PRIMARY, 'Layout is missing a primary monitor');
@@ -64,6 +52,10 @@ export function validatePlan(plan, caps) {
             'Layout contains multiple primary monitors');
     }
 
+    return null;
+}
+
+function checkOverlaps(monitors, rects) {
     const overlapping = [];
     for (let i = 0; i < rects.length; i++) {
         for (let j = i + 1; j < rects.length; j++) {
@@ -71,46 +63,58 @@ export function validatePlan(plan, caps) {
                 overlapping.push([monitors[i].connector, monitors[j].connector]);
         }
     }
+
     if (overlapping.length > 0) {
         return planError(ERROR_CODES.OVERLAP,
             'Logical monitors overlap',
             overlapping.flat());
     }
 
-    if (!isConnected(rects)) {
-        const seen = reachableFrom(rects);
-        const isolated = monitors
-            .filter((_monitor, index) => !seen.has(index))
-            .map(monitor => monitor.connector);
+    return null;
+}
 
-        return planError(ERROR_CODES.NOT_ADJACENT,
-            'Logical monitors not adjacent', isolated);
-    }
+function checkConnectivity(monitors, rects) {
+    if (isConnected(rects))
+        return null;
 
-    const {minX, minY, maxX, maxY} = boundingBox(rects);
-    if (minX !== 0 || minY !== 0) {
-        return planError(ERROR_CODES.OFFSET,
-            'Logical monitor positions are offset');
-    }
+    const seen = reachableFrom(rects);
+    const isolated = monitors
+        .filter((_monitor, index) => !seen.has(index))
+        .map(monitor => monitor.connector);
 
-    if (resolvedCaps.layoutMode === LAYOUT_MODE_PHYSICAL) {
-        for (const monitor of monitors) {
-            if (Math.abs(monitor.scale - Math.round(monitor.scale)) > EPSILON) {
-                return planError(ERROR_CODES.INVALID_SCALE,
-                    'A fractional scale with physical layout mode not allowed',
-                    [monitor.connector]);
-            }
+    return planError(ERROR_CODES.NOT_ADJACENT,
+        'Logical monitors not adjacent', isolated);
+}
+
+function checkPhysicalScales(monitors, resolvedCaps) {
+    if (resolvedCaps.layoutMode !== LAYOUT_MODE_PHYSICAL)
+        return null;
+
+    for (const monitor of monitors) {
+        if (Math.abs(monitor.scale - Math.round(monitor.scale)) > EPSILON) {
+            return planError(ERROR_CODES.INVALID_SCALE,
+                'A fractional scale with physical layout mode not allowed',
+                [monitor.connector]);
         }
     }
 
-    if (resolvedCaps.globalScaleRequired) {
-        const scale = monitors[0].scale;
-        if (monitors.some(monitor => Math.abs(monitor.scale - scale) > EPSILON)) {
-            return planError(ERROR_CODES.SCALE_MISMATCH,
-                'Logical monitor scales must be identical');
-        }
+    return null;
+}
+
+function checkUniformScales(monitors, resolvedCaps) {
+    if (!resolvedCaps.globalScaleRequired)
+        return null;
+
+    const scale = monitors[0].scale;
+    if (monitors.some(monitor => Math.abs(monitor.scale - scale) > EPSILON)) {
+        return planError(ERROR_CODES.SCALE_MISMATCH,
+            'Logical monitor scales must be identical');
     }
 
+    return null;
+}
+
+function checkModeSizes(monitors, resolvedCaps) {
     for (const monitor of monitors) {
         const expected = rectSizeForMode(monitor.mode, monitor.transform,
             monitor.scale, resolvedCaps.layoutMode);
@@ -129,12 +133,58 @@ export function validatePlan(plan, caps) {
         }
     }
 
-    if (resolvedCaps.maxScreenSize) {
-        const {width, height} = resolvedCaps.maxScreenSize;
-        if (maxX > width || maxY > height) {
-            return planError(ERROR_CODES.EXCEEDS_SCREEN,
-                `Layout ${maxX}x${maxY} exceeds the maximum screen size ${width}x${height}`);
-        }
+    return null;
+}
+
+function checkMaxScreenSize(bounds, resolvedCaps) {
+    if (!resolvedCaps.maxScreenSize)
+        return null;
+
+    const {width, height} = resolvedCaps.maxScreenSize;
+    if (bounds.maxX > width || bounds.maxY > height) {
+        return planError(ERROR_CODES.EXCEEDS_SCREEN,
+            `Layout ${bounds.maxX}x${bounds.maxY} exceeds the maximum screen size ${width}x${height}`);
+    }
+
+    return null;
+}
+
+/**
+ * Local mirror of Mutter's `meta_verify_logical_monitor_config_list()`.
+ */
+export function validatePlan(plan, caps) {
+    const resolvedCaps = caps ?? capabilitiesOf({});
+    const monitors = Array.isArray(plan?.monitors) ? plan.monitors : [];
+
+    if (monitors.length === 0)
+        return planError(ERROR_CODES.EMPTY_LAYOUT, 'Layout has no monitors');
+
+    const rects = monitors.map(monitor => ({
+        x: monitor.x,
+        y: monitor.y,
+        width: monitor.size.width,
+        height: monitor.size.height,
+    }));
+    const bounds = boundingBox(rects);
+
+    const checks = [
+        () => checkUsableSizes(rects),
+        () => checkPrimaryCount(monitors),
+        () => checkOverlaps(monitors, rects),
+        () => checkConnectivity(monitors, rects),
+        () => (bounds.minX !== 0 || bounds.minY !== 0)
+            ? planError(ERROR_CODES.OFFSET, 'Logical monitor positions are offset')
+            : null,
+        () => checkPhysicalScales(monitors, resolvedCaps),
+        () => checkUniformScales(monitors, resolvedCaps),
+        () => checkModeSizes(monitors, resolvedCaps),
+        () => checkMaxScreenSize(bounds, resolvedCaps),
+    ];
+
+    for (const check of checks) {
+        const error = check();
+        if (error)
+            return error;
     }
 
     return {ok: true};
@@ -323,6 +373,31 @@ export function toLogicalMonitorTuples(plan) {
  * Compares resolved geometry, not saved coordinates, so a layout saved on
  * another session still matches when the effective arrangement is identical.
  */
+function plannedMonitorMatchesCurrent(planned, current, caps) {
+    if (!current)
+        return false;
+
+    if (current.x !== planned.x || current.y !== planned.y)
+        return false;
+    if (current.transform !== planned.transform)
+        return false;
+    if (current.mode !== planned.mode)
+        return false;
+    if (Boolean(current.isPrimary) !== Boolean(planned.isPrimary))
+        return false;
+    if (Math.abs((current.scale || 1) - planned.scale) > EPSILON)
+        return false;
+
+    const currentSize = rectSizeForMode(
+        current.mode, current.transform, current.scale, caps.layoutMode);
+
+    if (!currentSize)
+        return false;
+
+    return currentSize.width === planned.size.width &&
+        currentSize.height === planned.size.height;
+}
+
 export function layoutMatchesState(layout, state) {
     const result = buildPlan(layout, state);
     if (!result.ok)
@@ -336,30 +411,8 @@ export function layoutMatchesState(layout, state) {
 
     for (const planned of result.plan.monitors) {
         const current = activeMonitors.find(monitor => monitor.connector === planned.connector);
-        if (!current)
+        if (!plannedMonitorMatchesCurrent(planned, current, caps))
             return false;
-
-        if (current.x !== planned.x || current.y !== planned.y)
-            return false;
-        if (current.transform !== planned.transform)
-            return false;
-        if (current.mode !== planned.mode)
-            return false;
-        if (Boolean(current.isPrimary) !== Boolean(planned.isPrimary))
-            return false;
-        if (Math.abs((current.scale || 1) - planned.scale) > EPSILON)
-            return false;
-
-        const currentSize = rectSizeForMode(
-            current.mode, current.transform, current.scale, caps.layoutMode);
-
-        if (!currentSize)
-            return false;
-
-        if (currentSize.width !== planned.size.width ||
-            currentSize.height !== planned.size.height) {
-            return false;
-        }
     }
 
     return true;

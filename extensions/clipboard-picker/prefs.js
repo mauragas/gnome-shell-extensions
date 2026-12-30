@@ -453,9 +453,10 @@ export default class ClipboardPickerPreferences extends ExtensionPreferences {
             const state = loadStoreFile();
             const count = countExpiredHistory(state,
                 {maxAgeHours: hours, now: Date.now()});
+            const entryLabel = count === 1 ? 'entry' : 'entries';
             this._expiredRow.subtitle = count === 0
                 ? `No entries older than ${describeHistoryMaxAge(hours)}.`
-                : `${count} entr${count === 1 ? 'y' : 'ies'} older than ` +
+                : `${count} ${entryLabel} older than ` +
                     `${describeHistoryMaxAge(hours)} will be deleted at the ` +
                     'next automatic check (or now, below).';
         } catch (e) {
