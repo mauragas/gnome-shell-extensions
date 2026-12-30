@@ -23,7 +23,8 @@ from your favorites or your clipboard history instead of re-copying things.
   button in the picker's header) opens Preferences, `Esc` closes. The
   History tab also has a **Clear History** button (next to the tabs) that
   wipes all history — favorites are kept — after an inline two-click
-  confirm (`Esc` cancels).
+  confirm (`Esc` cancels). The Clear History button is pointer-only;
+  keyboard users can use the panel menu's Clear History item instead.
 - **Panel icon** — top-bar clipboard icon (left-click opens the picker,
   right-click opens a quick menu with recent favorites/history, Clear
   History, and Preferences). The icon dims while history recording is off.

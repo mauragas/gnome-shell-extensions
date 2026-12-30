@@ -136,10 +136,11 @@ function checkModeSizes(monitors, resolvedCaps) {
     return null;
 }
 
-function checkMaxScreenSize(bounds, resolvedCaps) {
+function checkMaxScreenSize(getBounds, resolvedCaps) {
     if (!resolvedCaps.maxScreenSize)
         return null;
 
+    const bounds = getBounds();
     const {width, height} = resolvedCaps.maxScreenSize;
     if (bounds.maxX > width || bounds.maxY > height) {
         return planError(ERROR_CODES.EXCEEDS_SCREEN,
@@ -165,20 +166,35 @@ export function validatePlan(plan, caps) {
         width: monitor.size.width,
         height: monitor.size.height,
     }));
-    const bounds = boundingBox(rects);
+
+    // Bounds are computed lazily (and memoized): boundingBox spreads the
+    // rects into Math.min/Math.max, which throws RangeError on huge
+    // invalid plans. Computing it only when the OFFSET/max-screen checks
+    // need it lets earlier checks return their structured error first,
+    // preserving check order and first-error precedence.
+    let boundsCache = null;
+    const getBounds = () => {
+        if (boundsCache === null)
+            boundsCache = boundingBox(rects);
+
+        return boundsCache;
+    };
 
     const checks = [
         () => checkUsableSizes(rects),
         () => checkPrimaryCount(monitors),
         () => checkOverlaps(monitors, rects),
         () => checkConnectivity(monitors, rects),
-        () => (bounds.minX !== 0 || bounds.minY !== 0)
-            ? planError(ERROR_CODES.OFFSET, 'Logical monitor positions are offset')
-            : null,
+        () => {
+            const bounds = getBounds();
+            return (bounds.minX !== 0 || bounds.minY !== 0)
+                ? planError(ERROR_CODES.OFFSET, 'Logical monitor positions are offset')
+                : null;
+        },
         () => checkPhysicalScales(monitors, resolvedCaps),
         () => checkUniformScales(monitors, resolvedCaps),
         () => checkModeSizes(monitors, resolvedCaps),
-        () => checkMaxScreenSize(bounds, resolvedCaps),
+        () => checkMaxScreenSize(getBounds, resolvedCaps),
     ];
 
     for (const check of checks) {

@@ -192,9 +192,11 @@ export class ClipboardPicker {
         // recorded copy shifts indices in the history list).
         const selectedId = this._state ? this._selectedEntry()?.id : null;
         this._state = state;
-        if (this._tab === 'history' && !this._historyEnabled)
+        if (this._tab === 'history' && !this._historyEnabled) {
             this._tab = 'favorites';
-        if (this._state.history.length === 0)
+            this._confirmClearHistory = false;
+        }
+        if (!this._state?.history?.length)
             this._confirmClearHistory = false;
         if (selectedId) {
             const index = this._visibleEntries()
@@ -461,10 +463,10 @@ export class ClipboardPicker {
             tabsBox.add_child(this._historyTabBtn);
 
             // Clear-history button at the right end of the tabs row,
-            // after the History tab. Visibility/sensitivity/label are
-            // refreshed in _render(): shown only on the History tab
-            // while history is non-empty. Destructive, so it uses a
-            // two-step inline confirm (see _clearHistory()).
+            // after the History tab. Visibility/label are refreshed in
+            // _renderTabs(): shown only on the History tab while
+            // history is non-empty. Destructive, so it uses a two-step
+            // inline confirm (see _clearHistory()).
             this._clearHistoryBtn = new St.Button({
                 style_class: 'cp-clear-history-btn',
                 label: 'Clear History',
@@ -477,12 +479,11 @@ export class ClipboardPicker {
             } catch {
                 // Tooltip API unavailable; the label is self-explanatory.
             }
-            this._clearHistoryBtn.connect('button-press-event', () => {
+            this._clearHistoryBtn.connect('clicked', () => {
                 this._clearHistory();
-                return Clutter.EVENT_STOP;
             });
             tabsBox.add_child(this._clearHistoryBtn);
-    }
+        }
     }
 
     _build() {
@@ -693,19 +694,29 @@ export class ClipboardPicker {
             this._confirmClearHistory = true;
             this._confirmDeleteId = null;
             this._render();
+            this._entry?.grab_key_focus();
             return;
         }
 
         this._confirmClearHistory = false;
+        let alreadyRefreshed = false;
         try {
             const state = this._callbacks.onClearHistory?.();
-            if (state)
-                this._state = state;
+            if (state) {
+                // The extension's onClearHistory already called
+                // refreshState(state) with this same object, which
+                // assigned this._state and rendered it; skip the
+                // picker-side assign/render to avoid rendering twice.
+                alreadyRefreshed = state === this._state;
+                if (!alreadyRefreshed)
+                    this._state = state;
+            }
         } catch (e) {
             console.error(`[clipboard-picker] clear history failed: ${e.message}`);
         }
         this._selectedIndex = -1;
-        this._render();
+        if (!alreadyRefreshed)
+            this._render();
         this._entry?.grab_key_focus();
     }
 
@@ -835,6 +846,11 @@ export class ClipboardPicker {
         while (child) {
             const next = child.get_next_sibling();
             this._listBox.remove_child(child);
+            // Rows and the empty-list label are freshly built on every
+            // render (see _renderEntries/_renderEmptyList) and never
+            // reused, so destroy the detached actor and its handlers
+            // instead of leaving it for GC finalization.
+            child.destroy();
             child = next;
         }
     }
@@ -943,6 +959,8 @@ export class ClipboardPicker {
             if (this._closed || this._selectedIndex === index)
                 return Clutter.EVENT_PROPAGATE;
             this._selectedIndex = index;
+            this._confirmDeleteId = null;
+            this._confirmClearHistory = false;
             this._render();
             return Clutter.EVENT_PROPAGATE;
         });

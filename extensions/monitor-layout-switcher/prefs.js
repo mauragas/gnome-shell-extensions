@@ -232,7 +232,8 @@ export default class MonitorLayoutPreferences extends ExtensionPreferences {
         }));
         saveRow.connect('activated', () => {
             const state = readDisplayState();
-            if (!state?.monitors?.some(monitor => monitor.active))
+            if (!Array.isArray(state?.monitors) ||
+                !state.monitors.some(monitor => monitor.active))
                 return;
 
             const newLayout = createLayoutFromState(state, {

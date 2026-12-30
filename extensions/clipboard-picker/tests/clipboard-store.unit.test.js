@@ -34,7 +34,9 @@ import {
     entrySnippet,
     entryTitle,
     SYNC_FILE_NAME,
+    decideSyncTarget,
     expandHomePath,
+    isPlausibleAccelerator,
     resolveSyncPath,
     sanitizeSettingsSnapshot,
     parseSyncFile,
@@ -608,5 +610,57 @@ test('serialize with a settings snapshot round-trips through parseSyncFile', () 
 test('entryTitle prefers the label, then a one-line snippet', () => {
     assert.equal(entryTitle({text: 'body', label: 'Title'}), 'Title');
     assert.equal(entryTitle({text: 'body\nmore', label: '  '}), 'body');
-    assert.equal(entryTitle({text: '', label: ''}), '(empty)');
+    assert.equal(entryTitle({text: ''}), '(empty)');
+});
+
+test('expandHomePath anchors plain relative paths to the home dir', () => {
+    // Shell and Prefs run with different CWDs; a relative sync path
+    // must not resolve to different files per process.
+    assert.equal(expandHomePath('sync/clipboard.json', '/home/u'),
+        '/home/u/sync/clipboard.json');
+    assert.equal(expandHomePath('clipboard.json', '/home/u/'),
+        '/home/u/clipboard.json');
+    assert.equal(expandHomePath('../shared/c.json', '/home/u'),
+        '/home/u/../shared/c.json');
+    // Without a home dir (pure callers/tests) paths pass through.
+    assert.equal(expandHomePath('sync/c.json', undefined), 'sync/c.json');
+    assert.equal(expandHomePath('sync/c.json', ''), 'sync/c.json');
+    assert.equal(resolveSyncPath('sync', true, '/home/u'),
+        '/home/u/sync/clipboard.json');
+});
+
+test('sanitizeSettingsSnapshot drops implausible accelerators', () => {
+    assert.deepEqual(sanitizeSettingsSnapshot({
+        'open-picker': ['<Super>v', 'XF86AudioRaiseVolume', '<Control><Alt>x'],
+    }), {'open-picker': ['<Super>v', 'XF86AudioRaiseVolume', '<Control><Alt>x']});
+    assert.deepEqual(sanitizeSettingsSnapshot({
+        'open-picker': ['', '  ', '<Super>', '<Super v', 'a b', '<Super>v>'],
+    }), {'open-picker': []});
+    assert.equal(isPlausibleAccelerator('<Super>v'), true);
+    assert.equal(isPlausibleAccelerator('Page_Down'), true);
+    assert.equal(isPlausibleAccelerator('<Super>'), false);
+    assert.equal(isPlausibleAccelerator(''), false);
+    assert.equal(isPlausibleAccelerator(42), false);
+});
+
+test('decideSyncTarget resolves builtin/sync/blocked from probe facts', () => {
+    // No sync path or pending handshake -> built-in, never blocked.
+    assert.deepEqual(decideSyncTarget({}), {kind: 'builtin', blocked: false});
+    assert.deepEqual(decideSyncTarget({syncPath: '/s/c.json', pending: true}),
+        {kind: 'builtin', blocked: false});
+    // Missing sync file -> sync mode (created on next write), not blocked.
+    assert.deepEqual(decideSyncTarget({syncPath: '/s/c.json'}),
+        {kind: 'sync', blocked: false});
+    // Exists but not a regular file -> blocked fallback.
+    assert.deepEqual(decideSyncTarget(
+        {syncPath: '/s/c.json', exists: true, isRegular: false}),
+        {kind: 'builtin', blocked: true});
+    // Regular but invalid content -> blocked fallback.
+    assert.deepEqual(decideSyncTarget(
+        {syncPath: '/s/c.json', exists: true, isRegular: true, valid: false}),
+        {kind: 'builtin', blocked: true});
+    // Valid regular file -> sync.
+    assert.deepEqual(decideSyncTarget(
+        {syncPath: '/s/c.json', exists: true, isRegular: true, valid: true}),
+        {kind: 'sync', blocked: false});
 });

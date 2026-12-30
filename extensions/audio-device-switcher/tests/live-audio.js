@@ -1,13 +1,32 @@
 import {execFileSync} from 'node:child_process';
+import {existsSync} from 'node:fs';
+import {dirname} from 'node:path';
+
+function resolveWpctlPath() {
+    const candidates = [
+        process.env.WPCTL,
+        '/usr/bin/wpctl',
+        '/bin/wpctl',
+        '/usr/local/bin/wpctl',
+    ].filter(Boolean);
+
+    for (const candidate of candidates) {
+        if (existsSync(candidate))
+            return candidate;
+    }
+
+    return '/usr/bin/wpctl';
+}
 
 function runWpctl(args) {
     // Invoke wpctl by absolute path (never a bare name resolved through
-    // PATH) and pin PATH to fixed system directories instead of
-    // inheriting a potentially writable/relative PATH from the
-    // environment.
-    return execFileSync('/usr/bin/wpctl', args, {
+    // PATH) and pin PATH to the wpctl directory plus fixed system
+    // directories instead of inheriting a potentially writable/relative
+    // PATH from the environment.
+    const wpctlPath = resolveWpctlPath();
+    return execFileSync(wpctlPath, args, {
         encoding: 'utf8',
-        env: {...process.env, PATH: '/usr/bin:/bin'},
+        env: {...process.env, PATH: `${dirname(wpctlPath)}:/usr/bin:/bin`},
     });
 }
 
@@ -40,7 +59,8 @@ function parseStatusEntries(output, sectionName) {
     let inAudioSection = false;
     let currentSection = '';
 
-    for (const line of lines) {
+    for (const rawLine of lines) {
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
         const trimmed = line.trim();
         if (trimmed === 'Audio') {
             inAudioSection = true;
@@ -63,18 +83,36 @@ function parseStatusEntries(output, sectionName) {
         if (currentSection !== sectionName)
             continue;
 
-        // One whitespace run before the optional '*' marker (captured
-        // with its trailing spaces): splitting that run across two
-        // `\s*` quantifiers around an optional group backtracked
-        // super-linearly on long device names.
-        const entryMatch = line.match(/^\s*│\s*(\*\s*)?(\d+)\.\s+(.+)$/u);
-        if (!entryMatch)
+        // Parse "<ws>│ [<ws>] [*] <id>.<ws+><name>" by index scan, not
+        // regex: adjacent `\s*` quantifiers around the optional '*'
+        // group backtracked super-linearly on long non-matching lines.
+        let rest = line.trimStart();
+        if (!rest.startsWith('│'))
+            continue;
+        rest = rest.slice(1).trimStart();
+        let isDefault = false;
+        if (rest.startsWith('*')) {
+            isDefault = true;
+            rest = rest.slice(1).trimStart();
+        }
+        let digitEnd = 0;
+        while (digitEnd < rest.length &&
+            rest[digitEnd] >= '0' && rest[digitEnd] <= '9')
+            digitEnd++;
+        if (digitEnd === 0 || rest[digitEnd] !== '.')
+            continue;
+        const id = Number.parseInt(rest.slice(0, digitEnd), 10);
+        rest = rest.slice(digitEnd + 1);
+        if (!rest || !/\s/.test(rest[0]))
+            continue;
+        const listedName = rest.trimStart();
+        if (!listedName)
             continue;
 
         entries.push({
-            id: Number.parseInt(entryMatch[2], 10),
-            isDefault: !!entryMatch[1],
-            listedName: stripVolumeSuffix(entryMatch[3]).trim(),
+            id,
+            isDefault,
+            listedName: stripVolumeSuffix(listedName).trim(),
         });
     }
 

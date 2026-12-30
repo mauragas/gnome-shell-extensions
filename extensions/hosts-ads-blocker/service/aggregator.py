@@ -462,6 +462,9 @@ async def _main() -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     # Blocking file I/O runs in a worker thread so the event loop is not
     # stalled while writing potentially megabytes of hosts entries.
+    # Note: cancelling this await cannot stop a write already running in
+    # the worker thread (asyncio.to_thread threads are not interruptible);
+    # the atomic rename in _write_hosts_file_atomically keeps that safe.
     await asyncio.to_thread(
         _write_hosts_file_atomically, output,
         header + "\n".join(sorted_hosts) + "\n")

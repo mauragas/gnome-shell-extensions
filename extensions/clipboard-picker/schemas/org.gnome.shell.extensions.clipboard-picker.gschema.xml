@@ -51,6 +51,17 @@
       <description>Internal handshake: true while a switch to an existing sync file awaits an extension restart. The extension falls back to the built-in store meanwhile and clears this at startup</description>
     </key>
 
+    <!-- Internal: set by the extension while it pushes a sync-file
+         settings snapshot into GSettings, cleared right after. Both
+         processes check it so a snapshot-applied enable-history=false
+         does not trigger the history-wipe or cap handlers in either
+         process. Not part of the settings snapshot. -->
+    <key name="sync-snapshot-applying" type="b">
+      <default>false</default>
+      <summary>Sync snapshot being applied</summary>
+      <description>Internal cross-process handshake: true while the extension applies a sync-file settings snapshot, so neither process treats the restored values as user toggles (in particular, restoring enable-history=false must not wipe the just-restored history)</description>
+    </key>
+
     <key name="open-picker" type="as">
       <default>['&lt;Super&gt;v']</default>
       <summary>Open the clipboard picker</summary>

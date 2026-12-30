@@ -131,6 +131,9 @@ export function formatCount(value) {
     // `/\B(?=(\d{3})+(?!\d))/g` lookahead backtracks super-linearly.
     const truncated = Math.trunc(value);
     const digits = String(Math.abs(truncated));
+    if (!/^\d+$/.test(digits))
+        return String(truncated);
+
     const groups = [];
     for (let end = digits.length; end > 0; end -= 3)
         groups.unshift(digits.slice(Math.max(0, end - 3), end));

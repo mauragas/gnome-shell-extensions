@@ -570,9 +570,10 @@ function placementToRects(placed, count) {
     } : null);
 }
 
-function isPlacementValid(rects) {
-    // `Number.isFinite` keeps NaN dimensions invalid, which a plain
-    // `<= 0` comparison would let through.
+export function isPlacementValid(rects) {
+    // `Number.isFinite` deliberately rejects NaN, Infinity and
+    // non-number dimensions (e.g. numeric strings): a plain `<= 0`
+    // comparison would let Infinity and numeric strings through.
     const hasInvalidSize = rect => !rect ||
         !Number.isFinite(rect.width) || !Number.isFinite(rect.height) ||
         rect.width <= 0 || rect.height <= 0;

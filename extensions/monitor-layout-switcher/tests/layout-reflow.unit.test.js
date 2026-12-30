@@ -8,6 +8,8 @@ import {
     normalizeLayout,
 } from '../lib/display-plan.js';
 
+import {isPlacementValid} from '../lib/geometry.js';
+
 import {
     mode,
     monitor,
@@ -39,6 +41,15 @@ function assertValidPlan(result, caps, label = '') {
     assert.equal(minX, 0, `${label} min x is ${minX}`);
     assert.equal(minY, 0, `${label} min y is ${minY}`);
 }
+
+test('isPlacementValid deliberately rejects Infinity and string widths', () => {
+    assert.equal(isPlacementValid([{x: 0, y: 0, width: 1920, height: 1080}]), true);
+    assert.equal(isPlacementValid([{x: 0, y: 0, width: Infinity, height: 1080}]), false);
+    assert.equal(isPlacementValid([{x: 0, y: 0, width: 1920, height: Infinity}]), false);
+    assert.equal(isPlacementValid([{x: 0, y: 0, width: '1920', height: 1080}]), false);
+    assert.equal(isPlacementValid([{x: 0, y: 0, width: 1920, height: '1080'}]), false);
+    assert.equal(isPlacementValid([{x: 0, y: 0, width: NaN, height: 1080}]), false);
+});
 
 test('exact replay preserves saved geometry when modes are available', () => {
     const result = buildPlan(leftLaptopLayout, waylandLogicalState);

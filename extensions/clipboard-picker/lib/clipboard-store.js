@@ -276,12 +276,59 @@ export function sanitizeSettingsSnapshot(raw) {
         const value = raw[key];
         if (Array.isArray(value) &&
             value.every(item => typeof item === 'string'))
-            snapshot[key] = [...value];
+            snapshot[key] = value.filter(isPlausibleAccelerator);
     }
     return snapshot;
 }
 
-/** Expand a leading `~/` (and bare `~`) in a user-typed path. */
+/**
+ * Plausibility check for an accelerator string from a sync file:
+ * optional `<Modifier>` groups followed by a non-empty, whitespace-free
+ * key name. This is not a full Gtk.accelerator_parse (the pure store
+ * layer cannot import Gtk), but it drops empty/garbled entries that
+ * would otherwise fail keybinding registration silently. `~other`-style
+ * key names with spaces or unbalanced brackets are rejected.
+ */
+export function isPlausibleAccelerator(value) {
+    if (typeof value !== 'string')
+        return false;
+    const trimmed = value.trim();
+    if (!trimmed || /\s/.test(trimmed))
+        return false;
+    return /^(<[^<>\s]+>)+[^\s<>]+$/.test(trimmed) ||
+        /^[^\s<>]+$/.test(trimmed);
+}
+
+/**
+ * Decide which file is the active store from probe facts (pure, so
+ * storage.js resolution can be unit-tested). A configured sync path
+ * that exists but is not a valid regular file is blocked (built-in
+ * fallback, sync file never overwritten); a missing sync file counts
+ * as sync mode (it will be created on the next write).
+ */
+export function decideSyncTarget({
+    syncPath = '',
+    pending = false,
+    exists = false,
+    isRegular = false,
+    valid = false,
+} = {}) {
+    if (!syncPath || pending)
+        return {kind: 'builtin', blocked: false};
+    if (exists && !isRegular)
+        return {kind: 'builtin', blocked: true};
+    if (exists && isRegular && !valid)
+        return {kind: 'builtin', blocked: true};
+    return {kind: 'sync', blocked: false};
+}
+
+/**
+ * Expand a leading `~/` (and bare `~`) in a user-typed path. A plain
+ * relative path is anchored to the home directory when one is given:
+ * Shell and Preferences run with different working directories, so an
+ * unanchored relative path could silently resolve to different files
+ * per process. (`~other/...` stays untouched — unsupported.)
+ */
 export function expandHomePath(path, homeDir) {
     const trimmed = typeof path === 'string' ? path.trim() : '';
     if (!trimmed || !homeDir)
@@ -292,7 +339,11 @@ export function expandHomePath(path, homeDir) {
         return homeDir.endsWith('/')
             ? `${homeDir}${trimmed.slice(2)}`
             : `${homeDir}/${trimmed.slice(2)}`;
-    return trimmed;
+    if (trimmed.startsWith('/') || trimmed.startsWith('~'))
+        return trimmed;
+    return homeDir.endsWith('/')
+        ? `${homeDir}${trimmed}`
+        : `${homeDir}/${trimmed}`;
 }
 
 /**

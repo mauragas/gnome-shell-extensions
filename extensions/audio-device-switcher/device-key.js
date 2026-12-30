@@ -131,13 +131,18 @@ export function isLegacyPortBasedKey(storedKey, direction) {
     // Input ports accept any label after the bracket, provided something
     // follows it (`port` is trimmed above, so a non-empty remainder is
     // equivalent to the old `\s*.+` tail without the backtracking regex).
+    // The remainder must also contain no line terminators, matching the
+    // old regex where `.` does not match `\n`, `\r`, `\u2028` or `\u2029`.
     const lowerPort = port.toLowerCase();
     let inputPrefix = null;
     if (lowerPort.startsWith('[input]'))
         inputPrefix = '[input]';
     else if (lowerPort.startsWith('[in]'))
         inputPrefix = '[in]';
-    return inputPrefix !== null && lowerPort.slice(inputPrefix.length).trim() !== '';
+    const remainder = inputPrefix !== null
+        ? lowerPort.slice(inputPrefix.length) : '';
+    return inputPrefix !== null && remainder.trim() !== '' &&
+        !/[\n\r\u2028\u2029]/.test(remainder);
 }
 
 export function humanizeToken(token) {

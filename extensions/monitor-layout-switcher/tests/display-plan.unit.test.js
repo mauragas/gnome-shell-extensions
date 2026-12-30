@@ -510,6 +510,26 @@ test('validatePlan mirrors Mutter rejection codes', () => {
     assert.equal(modeMismatch.code, ERROR_CODES.MODE_SIZE_MISMATCH);
 });
 
+test('validatePlan returns a structured error for huge invalid plans', () => {
+    // boundingBox spreads rects into Math.min/Math.max, which throws
+    // RangeError on huge inputs; bounds must stay lazy so the earlier
+    // NO_PRIMARY check wins instead of throwing.
+    const monitors = Array.from({length: 200000}, (_, index) => ({
+        connector: `DP-${index}`,
+        mode: '1920x1080@60.000',
+        transform: 0,
+        scale: 1,
+        x: 0,
+        y: 0,
+        size: {width: 1920, height: 1080},
+        isPrimary: false,
+    }));
+
+    const result = validatePlan({monitors}, xorgPhysicalState.capabilities);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, ERROR_CODES.NO_PRIMARY);
+});
+
 test('toLogicalMonitorTuples emits the D-Bus shape', () => {
     const result = buildPlan(leftLaptopLayout, xorgPhysicalState);
     const tuples = toLogicalMonitorTuples(result.plan);
