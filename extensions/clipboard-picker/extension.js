@@ -92,6 +92,7 @@ export default class ClipboardPickerExtension extends Extension {
             onPick: (entry, _tab) => this._copyFromPicker(entry.text),
             onTogglePin: (entry, tab) => this._togglePin(entry, tab),
             onDelete: (entry, tab) => this._deleteEntry(entry, tab),
+            onClearHistory: () => this._clearHistory(),
             onOpenPreferences: () => {
                 if (this._settings)
                     this.openPreferences();
@@ -612,6 +613,26 @@ export default class ClipboardPickerExtension extends Extension {
         }
     }
 
+    // Wipe all history (favorites kept) for both the picker's
+    // "Clear History" button and the panel menu item. Returns the
+    // fresh state so the picker can re-render in place.
+    _clearHistory() {
+        if (!this._settings)
+            return null;
+        try {
+            const {state} = updateStoreFile(store => {
+                wipeHistory(store);
+                return true;
+            });
+            this._store = state;
+            this._picker?.refreshState?.(state);
+            return state;
+        } catch (e) {
+            console.error(`[clipboard-picker] clear history failed: ${e.message}`);
+            return null;
+        }
+    }
+
     // ── Picker open/close ──────────────────────────────────────────────────
 
     _togglePicker(source = 'shortcut') {
@@ -772,18 +793,7 @@ export default class ClipboardPickerExtension extends Extension {
 
         if (historyEnabled && store.history.length > 0) {
             const clearItem = new PopupMenu.PopupMenuItem('Clear History');
-            clearItem.connect('activate', () => {
-                try {
-                    const {state} = updateStoreFile(storeToClear => {
-                        wipeHistory(storeToClear);
-                        return true;
-                    });
-                    this._store = state;
-                    this._picker?.refreshState?.(state);
-                } catch (e) {
-                    console.error(`[clipboard-picker] clear history failed: ${e.message}`);
-                }
-            });
+            clearItem.connect('activate', () => this._clearHistory());
             menu.addMenuItem(clearItem);
         }
 

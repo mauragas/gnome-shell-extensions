@@ -27,6 +27,7 @@ import {
 //   onPick(entry, tab)
 //   onTogglePin(entry, tab) -> state | void
 //   onDelete(entry, tab)    -> state | void
+//   onClearHistory()          -> state | void
 //   onOpenPreferences()       (gear button / Ctrl+,)
 //   onClose(tab)
 
@@ -39,6 +40,8 @@ const EDGE_MARGIN = 12;
 const HINT_TEXT = '↑↓ navigate • Enter select • Tab Favorites/History • ' +
     'Ctrl+P pin • Del delete • Ctrl+, settings • Esc close';
 const CONFIRM_DELETE_TEXT = 'Delete this favorite? Press Del again to confirm.';
+const CONFIRM_CLEAR_HISTORY_TEXT = 'Clear all history? Click “Confirm Clear” ' +
+    'again to confirm. Esc cancels.';
 const EMPTY_FAVORITES_TEXT = 'No favorites yet.\n' +
     'Press Ctrl+P on a history item, or add one in Preferences.';
 const EMPTY_HISTORY_TEXT = 'No history yet.\n' +
@@ -88,10 +91,12 @@ export class ClipboardPicker {
         this._hintLabel = null;
         this._favoriteTabBtn = null;
         this._historyTabBtn = null;
+        this._clearHistoryBtn = null;
         this._state = null;
         this._tab = 'history';
         this._selectedIndex = -1;
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
         this._closed = true;
     }
 
@@ -126,6 +131,7 @@ export class ClipboardPicker {
                 : 'history');
         this._selectedIndex = -1;
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
 
         try {
             this._build();
@@ -185,6 +191,8 @@ export class ClipboardPicker {
         this._state = state;
         if (this._tab === 'history' && !this._historyEnabled)
             this._tab = 'favorites';
+        if (this._state.history.length === 0)
+            this._confirmClearHistory = false;
         if (selectedId) {
             const index = this._visibleEntries()
                 .findIndex(entry => entry.id === selectedId);
@@ -262,9 +270,11 @@ export class ClipboardPicker {
         this._hintLabel = null;
         this._favoriteTabBtn = null;
         this._historyTabBtn = null;
+        this._clearHistoryBtn = null;
         this._state = null;
         this._selectedIndex = -1;
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
     }
 
     _visibleEntries() {
@@ -438,6 +448,7 @@ export class ClipboardPicker {
                 return;
             this._selectedIndex = -1;
             this._confirmDeleteId = null;
+            this._confirmClearHistory = false;
             this._render();
         };
         try {
@@ -487,6 +498,29 @@ export class ClipboardPicker {
             });
             this._historyTabBtn.connect('clicked', () => this._switchTab('history'));
             tabsBox.add_child(this._historyTabBtn);
+
+            // Clear-history button at the right end of the tabs row,
+            // after the History tab. Visibility/sensitivity/label are
+            // refreshed in _render(): shown only on the History tab
+            // while history is non-empty. Destructive, so it uses a
+            // two-step inline confirm (see _clearHistory()).
+            this._clearHistoryBtn = new St.Button({
+                style_class: 'cp-clear-history-btn',
+                label: 'Clear History',
+                can_focus: false,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            try {
+                this._clearHistoryBtn.set_tooltip_text?.(
+                    'Delete all clipboard history (favorites are kept)');
+            } catch {
+                // Tooltip API unavailable; the label is self-explanatory.
+            }
+            this._clearHistoryBtn.connect('button-press-event', () => {
+                this._clearHistory();
+                return Clutter.EVENT_STOP;
+            });
+            tabsBox.add_child(this._clearHistoryBtn);
         }
 
         this._scrollView = new St.ScrollView({
@@ -532,6 +566,7 @@ export class ClipboardPicker {
         this._tab = tab;
         this._selectedIndex = -1;
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
         this._render();
         this._entry?.grab_key_focus();
     }
@@ -583,6 +618,7 @@ export class ClipboardPicker {
             console.error(`[clipboard-picker] toggle pin failed: ${e.message}`);
         }
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
         this._render();
         this._entry?.grab_key_focus();
     }
@@ -596,12 +632,14 @@ export class ClipboardPicker {
         if (this._tab === 'favorites') {
             if (this._confirmDeleteId !== entry.id) {
                 this._confirmDeleteId = entry.id;
+                this._confirmClearHistory = false;
                 this._render();
                 return;
             }
         }
 
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
         try {
             const state = this._callbacks.onDelete?.(entry, this._tab);
             if (state)
@@ -609,6 +647,35 @@ export class ClipboardPicker {
         } catch (e) {
             console.error(`[clipboard-picker] delete failed: ${e.message}`);
         }
+        this._render();
+        this._entry?.grab_key_focus();
+    }
+
+    _clearHistory() {
+        if (this._closed || this._tab !== 'history' ||
+            !this._historyEnabled || !this._state?.history?.length)
+            return;
+
+        // Destructive bulk action: first click arms the inline confirm
+        // (button turns into "Confirm Clear" and the hint explains);
+        // a second click wipes history. Favorites are always kept.
+        // Esc, tab switch, typing, or moving the selection disarms it.
+        if (!this._confirmClearHistory) {
+            this._confirmClearHistory = true;
+            this._confirmDeleteId = null;
+            this._render();
+            return;
+        }
+
+        this._confirmClearHistory = false;
+        try {
+            const state = this._callbacks.onClearHistory?.();
+            if (state)
+                this._state = state;
+        } catch (e) {
+            console.error(`[clipboard-picker] clear history failed: ${e.message}`);
+        }
+        this._selectedIndex = -1;
         this._render();
         this._entry?.grab_key_focus();
     }
@@ -625,6 +692,7 @@ export class ClipboardPicker {
                 entries.length;
         }
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
         this._render();
     }
 
@@ -637,7 +705,10 @@ export class ClipboardPicker {
         const ctrl = (modifiers & Clutter.ModifierType.CONTROL_MASK) !== 0;
 
         if (keysym === Clutter.KEY_Escape) {
-            if (this._confirmDeleteId) {
+            if (this._confirmClearHistory) {
+                this._confirmClearHistory = false;
+                this._render();
+            } else if (this._confirmDeleteId) {
                 this._confirmDeleteId = null;
                 this._render();
             } else {
@@ -699,10 +770,21 @@ export class ClipboardPicker {
                 ? 'cp-tab cp-tab-active'
                 : 'cp-tab';
         }
+        if (this._clearHistoryBtn) {
+            const hasHistory = (this._state.history?.length ?? 0) > 0;
+            this._clearHistoryBtn.visible =
+                this._tab === 'history' && this._historyEnabled && hasHistory;
+            this._clearHistoryBtn.label = this._confirmClearHistory
+                ? 'Confirm Clear'
+                : 'Clear History';
+            this._clearHistoryBtn.style_class = this._confirmClearHistory
+                ? 'cp-clear-history-btn cp-clear-history-confirm'
+                : 'cp-clear-history-btn';
+        }
         if (this._hintLabel) {
-            this._hintLabel.text = this._confirmDeleteId
-                ? CONFIRM_DELETE_TEXT
-                : HINT_TEXT;
+            this._hintLabel.text = this._confirmClearHistory
+                ? CONFIRM_CLEAR_HISTORY_TEXT
+                : (this._confirmDeleteId ? CONFIRM_DELETE_TEXT : HINT_TEXT);
         }
 
         let child = this._listBox.get_first_child();

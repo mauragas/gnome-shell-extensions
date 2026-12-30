@@ -20,7 +20,10 @@ from your favorites or your clipboard history instead of re-copying things.
   `↑`/`↓` navigate, `Enter` copies the selection to the clipboard and
   closes, `Tab` switches Favorites/History, `Ctrl+P` pins/unpins, `Del`
   deletes (with an inline confirm for favorites), `Ctrl+,` (or the gear
-  button in the picker's header) opens Preferences, `Esc` closes.
+  button in the picker's header) opens Preferences, `Esc` closes. The
+  History tab also has a **Clear History** button (next to the tabs) that
+  wipes all history — favorites are kept — after an inline two-click
+  confirm (`Esc` cancels).
 - **Panel icon** — top-bar clipboard icon (left-click opens the picker,
   right-click opens a quick menu with recent favorites/history, Clear
   History, and Preferences). The icon dims while history recording is off.
