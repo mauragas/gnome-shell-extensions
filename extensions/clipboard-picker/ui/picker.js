@@ -56,7 +56,7 @@ function getPrimaryMonitorRect() {
 }
 
 function getPointerCoords() {
-    // Pattern mirrors extensions/razer-keyboard-rgb-control/ui/monitor-placement.js.
+    // Read the pointer position when the shell exposes it.
     try {
         const pointer = global.get_pointer?.();
         if (Array.isArray(pointer) && pointer.length >= 2 &&

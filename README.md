@@ -22,11 +22,6 @@ Each extension lives in a directory named after its GNOME Shell UUID. That mirro
 
 Supporting files such as `prefs.js`, `shared.js`, `lib/`, `ui/`, `tests/`, and a local `package.json` can live alongside the runtime files when an extension needs them.
 
-> **Moved:** Razer Cooling Pad (standalone Python/`systemd` helper, never a
-> GNOME Shell extension) now lives in
-> [linux-apps](https://github.com/mauragas/linux-apps) at
-> `apps/razer-cooling-pad/`.
-
 ## Extensions in this repository
 
 | Extension | UUID | GNOME Shell | Folder | Notes |
@@ -35,7 +30,6 @@ Supporting files such as `prefs.js`, `shared.js`, `lib/`, `ui/`, `tests/`, and a
 | Audio Device Switcher | `audio-device-switcher` | 46–48 | `extensions/audio-device-switcher/` | Select and persist default audio output/input devices from the top bar |
 | Folder Mirror | `folder-mirror` | 46–48 | `extensions/folder-mirror/` | Mirror local development folders with rsync/Unison from the top bar |
 | Monitor Layout Switcher | `monitor-layout-switcher` | 46–48 | `extensions/monitor-layout-switcher/` | Switch between saved multi-monitor layouts from the top bar |
-| Razer Keyboard RGB Control | `razer-keyboard-rgb-control` | 46–48 | `extensions/razer-keyboard-rgb-control/` | OpenRazer-powered RGB presets and per-key control for the Razer BlackWidow V3 Tenkeyless |
 | Clipboard Picker | `clipboard-picker` | 46–48 | `extensions/clipboard-picker/` | Save copied text, pin favorites, and pick from favorites/history with a custom shortcut popup |
 
 Per-extension usage and troubleshooting notes live next to the source:
@@ -44,7 +38,6 @@ Per-extension usage and troubleshooting notes live next to the source:
 - [`extensions/audio-device-switcher/README.md`](extensions/audio-device-switcher/README.md)
 - [`extensions/folder-mirror/README.md`](extensions/folder-mirror/README.md)
 - [`extensions/monitor-layout-switcher/README.md`](extensions/monitor-layout-switcher/README.md)
-- [`extensions/razer-keyboard-rgb-control/README.md`](extensions/razer-keyboard-rgb-control/README.md)
 - [`extensions/clipboard-picker/README.md`](extensions/clipboard-picker/README.md)
 
 ## Install an extension
@@ -52,8 +45,7 @@ Per-extension usage and troubleshooting notes live next to the source:
 Install one extension from its directory — run the two lines below once,
 with the folder replaced by the extension you want (for example
 `extensions/hosts-ads-blocker`, `extensions/audio-device-switcher`,
-`extensions/folder-mirror`, `extensions/monitor-layout-switcher`,
-`extensions/razer-keyboard-rgb-control` or
+`extensions/folder-mirror`, `extensions/monitor-layout-switcher` or
 `extensions/clipboard-picker`):
 
 ```bash
