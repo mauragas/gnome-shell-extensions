@@ -77,11 +77,9 @@ export function parseGeneratedHeader(text) {
  * instead of loading it fully into memory.
  */
 export class ManagedBlockScanner {
-    constructor() {
-        this._buffer = '';
-        this._inBlock = false;
-        this.found = false;
-    }
+    _buffer = '';
+    _inBlock = false;
+    found = false;
 
     _processLine(line) {
         const text = line.endsWith('\r') ? line.slice(0, -1) : line;
@@ -129,5 +127,16 @@ export function formatCount(value) {
     if (value === null || value === undefined || !Number.isFinite(value))
         return '—';
 
-    return String(Math.trunc(value)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    // Group digits in threes from the right by hand; the classic
+    // `/\B(?=(\d{3})+(?!\d))/g` lookahead backtracks super-linearly.
+    const truncated = Math.trunc(value);
+    const digits = String(Math.abs(truncated));
+    if (!/^\d+$/.test(digits))
+        return String(truncated);
+
+    const groups = [];
+    for (let end = digits.length; end > 0; end -= 3)
+        groups.unshift(digits.slice(Math.max(0, end - 3), end));
+
+    return `${truncated < 0 ? '-' : ''}${groups.join(',')}`;
 }

@@ -28,11 +28,20 @@ function normalizeRelativePath(relativePath) {
     if (typeof relativePath !== 'string')
         return '';
 
-    return relativePath
-        .trim()
-        .replace(/^\.\//u, '')
-        .replace(/^\/+/, '')
-        .replace(/\/+$/u, '');
+    let normalized = relativePath.trim();
+    if (normalized.startsWith('./'))
+        normalized = normalized.slice(2);
+
+    // Strip leading/trailing slashes by index instead of `/\/+$/`-style
+    // regexes, which backtrack on long runs of slashes.
+    let start = 0;
+    while (normalized[start] === '/')
+        start++;
+    let end = normalized.length;
+    while (end > start && normalized[end - 1] === '/')
+        end--;
+
+    return normalized.slice(start, end);
 }
 
 function parseNullSeparatedPaths(text) {
@@ -184,6 +193,52 @@ export async function resolveGitIgnoreReferenceRoot(candidatePaths) {
     return null;
 }
 
+function childDirectoryPath(targetRootPath, parentRelativePath) {
+    if (!parentRelativePath)
+        return targetRootPath;
+
+    return GLib.build_filenamev([targetRootPath, ...parentRelativePath.split('/')]);
+}
+
+function collectTreeChildren(targetRootPath, parentRelativePath) {
+    const children = enumerateDirectoryChildren(
+        childDirectoryPath(targetRootPath, parentRelativePath));
+    const childMetadata = [];
+
+    for (const child of children) {
+        if (child.name === '.git')
+            continue;
+
+        const relativePath = parentRelativePath
+            ? `${parentRelativePath}/${child.name}`
+            : child.name;
+        const probePath = child.isDirectory
+            ? `${relativePath}/`
+            : relativePath;
+        childMetadata.push({
+            relativePath,
+            probePath,
+            isDirectory: child.isDirectory,
+        });
+    }
+
+    return childMetadata;
+}
+
+function partitionTreeChildren(childMetadata, ignoredProbeSet, ignoredPaths, stack) {
+    for (const child of childMetadata) {
+        const isIgnored = ignoredProbeSet.has(child.probePath) ||
+            ignoredProbeSet.has(child.relativePath);
+        if (isIgnored) {
+            ignoredPaths.push(child.relativePath);
+            continue;
+        }
+
+        if (child.isDirectory)
+            stack.push(child.relativePath);
+    }
+}
+
 export async function listIgnoredRelativePathsForTree(referenceRootPath, targetRootPath) {
     if (!referenceRootPath || !targetRootPath)
         return [];
@@ -196,43 +251,11 @@ export async function listIgnoredRelativePathsForTree(referenceRootPath, targetR
 
     while (stack.length > 0) {
         const parentRelativePath = stack.pop();
-        const parentDirectoryPath = parentRelativePath
-            ? GLib.build_filenamev([targetRootPath, ...parentRelativePath.split('/')])
-            : targetRootPath;
-        const children = enumerateDirectoryChildren(parentDirectoryPath);
-        const probes = [];
-        const childMetadata = [];
-
-        for (const child of children) {
-            if (child.name === '.git')
-                continue;
-
-            const relativePath = parentRelativePath
-                ? `${parentRelativePath}/${child.name}`
-                : child.name;
-            const probePath = child.isDirectory
-                ? `${relativePath}/`
-                : relativePath;
-            probes.push(probePath);
-            childMetadata.push({
-                relativePath,
-                probePath,
-                isDirectory: child.isDirectory,
-            });
-        }
+        const childMetadata = collectTreeChildren(targetRootPath, parentRelativePath);
+        const probes = childMetadata.map(child => child.probePath);
 
         const ignoredProbeSet = await checkIgnoredRelativePaths(referenceRootPath, probes);
-        for (const child of childMetadata) {
-            const isIgnored = ignoredProbeSet.has(child.probePath) ||
-                ignoredProbeSet.has(child.relativePath);
-            if (isIgnored) {
-                ignoredPaths.push(child.relativePath);
-                continue;
-            }
-
-            if (child.isDirectory)
-                stack.push(child.relativePath);
-        }
+        partitionTreeChildren(childMetadata, ignoredProbeSet, ignoredPaths, stack);
     }
 
     return uniqueRelativePaths(ignoredPaths);

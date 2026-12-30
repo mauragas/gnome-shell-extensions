@@ -11,6 +11,10 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import {
+    SETTINGS_SNAPSHOT_KEYS,
+    SNAPSHOT_BOOL_KEYS,
+    SNAPSHOT_INT_KEYS,
+    SNAPSHOT_STRV_KEYS,
     addToHistory,
     applyHistoryCleanup,
     enforceHistoryCap,
@@ -24,8 +28,21 @@ import {
     wipeHistory,
 } from './lib/clipboard-store.js';
 import {
+    collectStoreSettingsSnapshot,
+    configureStoreSettings,
+    getConfiguredSyncPath,
+    isSyncFileBlocked,
+    isSyncFileMode,
+    isSyncSwitchPending,
+    loadBuiltInStoreFile,
     loadStoreFile,
+    loadStoreFileAtPath,
+    loadSyncFileSettingsSnapshot,
+    probeSyncFile,
+    retryBlockedSyncFile,
+    saveStoreFileAt,
     updateStoreFile,
+    writeSettingsSnapshotToSyncFile,
 } from './storage.js';
 import {ClipboardPicker} from './ui/picker.js';
 
@@ -43,6 +60,14 @@ const QUICK_MENU_ITEM_LIMIT = 5;
 // store file constantly; cleanup also runs at startup and is re-checked
 // whenever the picker is opened.
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+// Debounce for writing settings changes back into the sync file's
+// settings snapshot (see _applySyncFileSettings).
+const SNAPSHOT_WRITE_DEBOUNCE_MS = 500;
+// Internal cross-process handshake (see schema): true while a sync-file
+// snapshot is being pushed into GSettings, so neither process treats
+// the restored values as user toggles.
+const SNAPSHOT_APPLYING_KEY = 'sync-snapshot-applying';
+const SYNC_MONITOR_DEBOUNCE_MS = 500;
 
 // ── Extension class ──────────────────────────────────────────────────────────
 export default class ClipboardPickerExtension extends Extension {
@@ -54,6 +79,12 @@ export default class ClipboardPickerExtension extends Extension {
         this._failureNotifyAt = {};
         this._pollTimeout = null;
         this._cleanupTimeout = null;
+        this._snapshotWriteTimeout = null;
+        this._syncMonitor = null;
+        this._syncMonitorSignalId = null;
+        this._syncMonitorTimeout = null;
+        this._syncMonitorPath = null;
+        this._lastSyncPath = '';
         this._watcherTarget = null;
         this._watcherSignalId = null;
         this._keybindingRegistered = false;
@@ -65,6 +96,14 @@ export default class ClipboardPickerExtension extends Extension {
         this._indicator = null;
         this._indicatorIcon = null;
         this._indicatorMenuOpenId = null;
+
+        // Sync file first: register the settings with the storage
+        // layer, then (before any settings-change handlers exist)
+        // clear a pending switch and push the sync file's settings
+        // snapshot into GSettings, so startup cleanup, the keybinding,
+        // the panel icon, and recording all see the restored values.
+        configureStoreSettings(this._settings);
+        this._applySyncFileSettings();
 
         try {
             this._clipboard = St.Clipboard.get_default();
@@ -92,6 +131,7 @@ export default class ClipboardPickerExtension extends Extension {
             onPick: (entry, _tab) => this._copyFromPicker(entry.text),
             onTogglePin: (entry, tab) => this._togglePin(entry, tab),
             onDelete: (entry, tab) => this._deleteEntry(entry, tab),
+            onClearHistory: () => this._clearHistory(),
             onOpenPreferences: () => {
                 if (this._settings)
                     this.openPreferences();
@@ -103,30 +143,18 @@ export default class ClipboardPickerExtension extends Extension {
         this._startCleanupTimer();
         this._registerKeybinding();
         this._connectSettingsSignals();
+        this._setupSyncFileMonitor();
         this._syncPanelIcon();
     }
 
-    disable() {
-        // Invalidate any in-flight async clipboard reads.
-        this._captureSeq++;
+    _removeTimeoutField(field) {
+        if (this[field]) {
+            GLib.source_remove(this[field]);
+            this[field] = null;
+        }
+    }
 
-        if (this._captureTimeout) {
-            GLib.source_remove(this._captureTimeout);
-            this._captureTimeout = null;
-        }
-        if (this._pollTimeout) {
-            GLib.source_remove(this._pollTimeout);
-            this._pollTimeout = null;
-        }
-        if (this._cleanupTimeout) {
-            GLib.source_remove(this._cleanupTimeout);
-            this._cleanupTimeout = null;
-        }
-        if (this._pasteTimeout) {
-            GLib.source_remove(this._pasteTimeout);
-            this._pasteTimeout = null;
-        }
-
+    _disconnectWatcher() {
         if (this._watcherSignalId !== null && this._watcherTarget) {
             try {
                 this._watcherTarget.disconnect(this._watcherSignalId);
@@ -136,23 +164,27 @@ export default class ClipboardPickerExtension extends Extension {
         }
         this._watcherSignalId = null;
         this._watcherTarget = null;
+    }
 
+    _disconnectSettingsSignals() {
         for (const id of this._settingsSignalIds ?? [])
             this._settings?.disconnect(id);
         this._settingsSignalIds = [];
+    }
 
-        if (this._keybindingRegistered) {
-            try {
-                Main.wm.removeKeybinding(OPEN_PICKER_KEY);
-            } catch (e) {
-                console.error(`[clipboard-picker] removeKeybinding failed: ${e.message}`);
-            }
-            this._keybindingRegistered = false;
+    _removePickerKeybinding() {
+        if (!this._keybindingRegistered)
+            return;
+
+        try {
+            Main.wm.removeKeybinding(OPEN_PICKER_KEY);
+        } catch (e) {
+            console.error(`[clipboard-picker] removeKeybinding failed: ${e.message}`);
         }
+        this._keybindingRegistered = false;
+    }
 
-        this._picker?.destroy();
-        this._picker = null;
-
+    _teardownIndicator() {
         if (this._indicatorMenuOpenId !== null && this._indicator) {
             try {
                 this._indicator.menu.disconnect(this._indicatorMenuOpenId);
@@ -164,14 +196,228 @@ export default class ClipboardPickerExtension extends Extension {
         this._indicator?.destroy();
         this._indicator = null;
         this._indicatorIcon = null;
+    }
 
-        // Writes are synchronous reload-modify-write, so there is no
-        // pending debounced write to flush here.
+    disable() {
+        // Invalidate any in-flight async clipboard reads.
+        this._captureSeq++;
+
+        // Flush a pending debounced snapshot write synchronously:
+        // discarding it would let the stale snapshot in the sync file
+        // roll the setting back at the next startup apply.
+        this._flushSnapshotWrite();
+        this._disconnectSyncFileMonitor();
+
+        const timeoutFields = [
+            '_captureTimeout',
+            '_pollTimeout',
+            '_cleanupTimeout',
+            '_pasteTimeout',
+            '_snapshotWriteTimeout',
+            '_syncMonitorTimeout',
+        ];
+        for (const field of timeoutFields)
+            this._removeTimeoutField(field);
+
+        this._disconnectWatcher();
+        this._disconnectSettingsSignals();
+        this._removePickerKeybinding();
+
+        this._picker?.destroy();
+        this._picker = null;
+
+        this._teardownIndicator();
+
+        configureStoreSettings(null);
         this._store = null;
         this._clipboard = null;
         this._selfCopyText = null;
         this._lastSeenText = null;
         this._settings = null;
+    }
+
+    // ── Sync file settings snapshot ────────────────────────────────────────
+    // When a sync file is configured, it carries a settings snapshot (see
+    // clipboard-store.js SETTINGS_SNAPSHOT_KEYS) next to favorites and
+    // history. GSettings stays the runtime source of truth — the
+    // snapshot is pushed into GSettings here at startup (before
+    // _connectSettingsSignals, so restoring enable-history=false does
+    // not trigger the history-wipe handler) and settings changes are
+    // written back debounced (_scheduleSnapshotWrite). storage.js
+    // handles the rest: pending-switch and blocked (unreadable sync
+    // file) fallbacks to the built-in store.
+
+    _isApplyingSyncSnapshot() {
+        try {
+            return !!this._settings?.get_boolean(SNAPSHOT_APPLYING_KEY);
+        } catch {
+            return false;
+        }
+    }
+
+    _applySyncFileSettings({logStatus = true} = {}) {
+        // Reaching startup means a pending switch's restart happened:
+        // clear the handshake so saving to the sync file resumes.
+        try {
+            if (this._settings.get_boolean('sync-file-switch-pending'))
+                this._settings.set_boolean('sync-file-switch-pending', false);
+        } catch (e) {
+            console.error(`[clipboard-picker] could not clear sync-file switch pending: ${e.message}`);
+        }
+
+        const snapshot = loadSyncFileSettingsSnapshot();
+        if (snapshot) {
+            // Suppress side effects in BOTH processes while applying:
+            // restoring enable-history=false must not wipe the
+            // just-restored history via this process's (or Prefs')
+            // changed::enable-history handler, and restoring the
+            // history limit must not cap via the limit handler.
+            let applied = 0;
+            try {
+                this._settings.set_boolean(SNAPSHOT_APPLYING_KEY, true);
+            } catch (e) {
+                console.error(`[clipboard-picker] could not set snapshot-applying flag: ${e.message}`);
+            }
+            try {
+                const apply = (keys, setter) => {
+                    for (const key of keys) {
+                        if (!(key in snapshot))
+                            continue;
+                        try {
+                            setter(key, snapshot[key]);
+                            applied++;
+                        } catch (e) {
+                            console.error(`[clipboard-picker] could not restore setting ${key}: ${e.message}`);
+                        }
+                    }
+                };
+                apply(SNAPSHOT_BOOL_KEYS, (key, value) =>
+                    this._settings.set_boolean(key, value));
+                apply(SNAPSHOT_INT_KEYS, (key, value) =>
+                    this._settings.set_int(key, value));
+                apply(SNAPSHOT_STRV_KEYS, (key, value) =>
+                    this._settings.set_strv(key, value));
+            } finally {
+                try {
+                    this._settings.set_boolean(SNAPSHOT_APPLYING_KEY, false);
+                } catch (e) {
+                    console.error(`[clipboard-picker] could not clear snapshot-applying flag: ${e.message}`);
+                }
+            }
+            if (applied > 0) {
+                console.log(`[clipboard-picker] restored ${applied} setting(s) ` +
+                    `from sync file ${getConfiguredSyncPath()}`);
+            }
+        }
+
+        this._lastSyncPath = getConfiguredSyncPath();
+
+        if (!logStatus)
+            return;
+        if (isSyncFileBlocked()) {
+            console.error(`[clipboard-picker] sync file ${getConfiguredSyncPath()} ` +
+                'is unreadable; falling back to the built-in store ' +
+                '(the sync file is left untouched)');
+        } else if (isSyncFileMode()) {
+            console.log(`[clipboard-picker] using sync file ${getConfiguredSyncPath()}`);
+        }
+    }
+
+    _scheduleSnapshotWrite() {
+        if (this._isApplyingSyncSnapshot())
+            return;
+        if (this._snapshotWriteTimeout)
+            GLib.source_remove(this._snapshotWriteTimeout);
+        this._snapshotWriteTimeout = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, SNAPSHOT_WRITE_DEBOUNCE_MS, () => {
+                this._snapshotWriteTimeout = null;
+                this._flushSnapshotWrite();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _flushSnapshotWrite() {
+        if (this._snapshotWriteTimeout) {
+            GLib.source_remove(this._snapshotWriteTimeout);
+            this._snapshotWriteTimeout = null;
+        }
+        if (!this._settings || this._isApplyingSyncSnapshot())
+            return;
+        try {
+            // Snapshot-only writer: no-ops unless an existing, valid
+            // sync file is the active target (see storage.js), so it
+            // can never resurrect a deleted sync file as empty.
+            if (writeSettingsSnapshotToSyncFile()) {
+                try {
+                    this._store = loadStoreFile();
+                } catch {
+                    // Keep the cached store.
+                }
+            }
+        } catch (e) {
+            console.error(`[clipboard-picker] sync settings write failed: ${e.message}`);
+        }
+    }
+
+    _setupSyncFileMonitor() {
+        this._disconnectSyncFileMonitor();
+        const syncPath = getConfiguredSyncPath();
+        this._syncMonitorPath = syncPath;
+        if (!syncPath || !this._settings)
+            return;
+        try {
+            this._syncMonitor = Gio.File.new_for_path(syncPath)
+                .monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
+            this._syncMonitorSignalId = this._syncMonitor.connect(
+                'changed', () => this._onSyncFileChanged());
+        } catch (e) {
+            console.error(`[clipboard-picker] sync file monitor failed: ${e.message}`);
+            this._syncMonitor = null;
+            this._syncMonitorSignalId = null;
+        }
+    }
+
+    _disconnectSyncFileMonitor() {
+        if (this._syncMonitorTimeout) {
+            GLib.source_remove(this._syncMonitorTimeout);
+            this._syncMonitorTimeout = null;
+        }
+        if (this._syncMonitorSignalId !== null && this._syncMonitor) {
+            try {
+                this._syncMonitor.disconnect(this._syncMonitorSignalId);
+            } catch {
+                // Monitor may already be gone during shutdown.
+            }
+        }
+        this._syncMonitorSignalId = null;
+        this._syncMonitor = null;
+    }
+
+    _onSyncFileChanged() {
+        if (this._syncMonitorTimeout)
+            GLib.source_remove(this._syncMonitorTimeout);
+        this._syncMonitorTimeout = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, SYNC_MONITOR_DEBOUNCE_MS, () => {
+                this._syncMonitorTimeout = null;
+                if (!this._settings)
+                    return GLib.SOURCE_REMOVE;
+                try {
+                    if (retryBlockedSyncFile()) {
+                        // The file parses again: apply its snapshot
+                        // (suppressed handlers) and rebind the picker
+                        // shortcut in case it changed.
+                        this._applySyncFileSettings({logStatus: false});
+                        this._removePickerKeybinding();
+                        this._registerKeybinding();
+                        this._syncPanelIcon();
+                    }
+                    this._store = loadStoreFile();
+                    this._picker?.refreshState?.(this._store);
+                } catch (e) {
+                    console.error(`[clipboard-picker] sync file change handling failed: ${e.message}`);
+                }
+                return GLib.SOURCE_REMOVE;
+            });
     }
 
     // ── Automatic history cleanup ──────────────────────────────────────────
@@ -392,7 +638,7 @@ export default class ClipboardPickerExtension extends Extension {
                 return outcome.added ? outcome : false;
             });
             this._store = state;
-            if (result && result.added)
+            if (result?.added)
                 this._picker?.refreshState?.(state);
         } catch (e) {
             console.error(`[clipboard-picker] failed to record clipboard: ${e.message}`);
@@ -452,7 +698,7 @@ export default class ClipboardPickerExtension extends Extension {
 
     _tryVirtualKeyboardPaste() {
         const VirtualKeyboard = Meta.VirtualKeyboard;
-        if (typeof VirtualKeyboard === 'undefined')
+        if (VirtualKeyboard === undefined)
             return false;
         try {
             const session = typeof VirtualKeyboard.new_session === 'function'
@@ -505,8 +751,7 @@ export default class ClipboardPickerExtension extends Extension {
             typeof Meta.is_wayland_compositor === 'function'
                 ? Meta.is_wayland_compositor()
                 : true;
-        const hasVirtualKeyboard =
-            typeof Meta.VirtualKeyboard !== 'undefined';
+        const hasVirtualKeyboard = Meta.VirtualKeyboard !== undefined;
         const hasXdotool = GLib.find_program_in_path('xdotool') !== null;
 
         let remedy;
@@ -608,6 +853,26 @@ export default class ClipboardPickerExtension extends Extension {
             return state;
         } catch (e) {
             console.error(`[clipboard-picker] delete failed: ${e.message}`);
+            return null;
+        }
+    }
+
+    // Wipe all history (favorites kept) for both the picker's
+    // "Clear History" button and the panel menu item. Returns the
+    // fresh state so the picker can re-render in place.
+    _clearHistory() {
+        if (!this._settings)
+            return null;
+        try {
+            const {state} = updateStoreFile(store => {
+                wipeHistory(store);
+                return true;
+            });
+            this._store = state;
+            this._picker?.refreshState?.(state);
+            return state;
+        } catch (e) {
+            console.error(`[clipboard-picker] clear history failed: ${e.message}`);
             return null;
         }
     }
@@ -772,18 +1037,7 @@ export default class ClipboardPickerExtension extends Extension {
 
         if (historyEnabled && store.history.length > 0) {
             const clearItem = new PopupMenu.PopupMenuItem('Clear History');
-            clearItem.connect('activate', () => {
-                try {
-                    const {state} = updateStoreFile(storeToClear => {
-                        wipeHistory(storeToClear);
-                        return true;
-                    });
-                    this._store = state;
-                    this._picker?.refreshState?.(state);
-                } catch (e) {
-                    console.error(`[clipboard-picker] clear history failed: ${e.message}`);
-                }
-            });
+            clearItem.connect('activate', () => this._clearHistory());
             menu.addMenuItem(clearItem);
         }
 
@@ -829,6 +1083,12 @@ export default class ClipboardPickerExtension extends Extension {
             settings.connect('changed::show-panel-icon', () =>
                 this._syncPanelIcon()),
             settings.connect('changed::enable-history', () => {
+                if (this._isApplyingSyncSnapshot()) {
+                    // Restored value, not a user toggle: do not wipe
+                    // the just-restored history. Panel icon still syncs.
+                    this._syncPanelIcon();
+                    return;
+                }
                 const enabled = settings.get_boolean('enable-history');
                 if (!enabled) {
                     // Privacy switch: stop recording and wipe stored
@@ -856,6 +1116,8 @@ export default class ClipboardPickerExtension extends Extension {
                 this._syncPanelIcon();
             }),
             settings.connect('changed::history-limit', () => {
+                if (this._isApplyingSyncSnapshot())
+                    return;
                 try {
                     const {state} = updateStoreFile(store => {
                         enforceHistoryCap(
@@ -872,9 +1134,73 @@ export default class ClipboardPickerExtension extends Extension {
             // the periodic timer / picker-open check handle expiry.
             // A new (or cleared) max-age, however, applies right away.
             settings.connect('changed::history-max-age-hours', () => {
+                if (this._isApplyingSyncSnapshot())
+                    return;
                 this._pruneExpiredHistory();
             }),
         ];
+
+        // Sync file: persist snapshot settings back into the file
+        // (debounced; connected after the startup snapshot apply in
+        // enable(), so restoring settings does not rewrite the file),
+        // and reload the cached store when the configured file changes
+        // (created-file switches apply immediately; switches to an
+        // existing file stay on the built-in store while pending and
+        // apply at the next extension start — see storage.js).
+        for (const key of SETTINGS_SNAPSHOT_KEYS) {
+            this._settingsSignalIds.push(
+                settings.connect(`changed::${key}`, () =>
+                    this._scheduleSnapshotWrite()));
+        }
+        this._settingsSignalIds.push(
+            settings.connect('changed::sync-file-path', () => {
+                try {
+                    const syncPath = getConfiguredSyncPath();
+                    const previousPath = this._lastSyncPath ?? '';
+                    // A path change WITHOUT the Prefs pending handshake
+                    // (manual `gsettings set`, or a just-created file):
+                    // treat an existing valid file as a pending switch
+                    // and apply its snapshot now (suppressed handlers),
+                    // instead of letting the first ordinary save
+                    // overwrite its settings section before any apply.
+                    // Seed a missing file from the previous store so
+                    // existing data is not stranded or started empty.
+                    if (syncPath && !isSyncSwitchPending() &&
+                        !this._isApplyingSyncSnapshot()) {
+                        const probe = probeSyncFile(syncPath);
+                        if (probe.exists && probe.valid) {
+                            settings.set_boolean(
+                                'sync-file-switch-pending', true);
+                            this._applySyncFileSettings({logStatus: false});
+                            this._removePickerKeybinding();
+                            this._registerKeybinding();
+                            this._syncPanelIcon();
+                        } else if (!probe.exists) {
+                            try {
+                                const seedState =
+                                    previousPath && previousPath !== syncPath
+                                        ? loadStoreFileAtPath(previousPath)
+                                        : (this._store ?? loadBuiltInStoreFile());
+                                settings.set_boolean(
+                                    'sync-file-switch-pending', true);
+                                saveStoreFileAt(syncPath, seedState,
+                                    collectStoreSettingsSnapshot());
+                                settings.set_boolean(
+                                    'sync-file-switch-pending', false);
+                            } catch (e) {
+                                console.error(`[clipboard-picker] sync file seed failed: ${e.message}`);
+                            }
+                        }
+                        // exists && !valid: blocked fallback applies.
+                    }
+                    this._lastSyncPath = syncPath;
+                    this._store = loadStoreFile();
+                    this._picker?.refreshState?.(this._store);
+                    this._setupSyncFileMonitor();
+                } catch (e) {
+                    console.error(`[clipboard-picker] sync file reload failed: ${e.message}`);
+                }
+            }));
     }
 }
 

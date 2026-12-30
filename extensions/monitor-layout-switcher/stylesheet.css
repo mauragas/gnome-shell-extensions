@@ -1,4 +1,7 @@
 /* Monitor Layout Switcher */
+/* GNOME Shell (St) CSS: `spacing` is an St property and StIcon/StLabel
+   are shell actor types; text sits on the shell popup-menu / dark
+   switcher-panel backgrounds. */
 
 /* ── Current layout section (top) ──────────────────────────────────────── */
 .mls-current-section {

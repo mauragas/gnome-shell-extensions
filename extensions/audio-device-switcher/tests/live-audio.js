@@ -1,11 +1,56 @@
 import {execFileSync} from 'node:child_process';
+import {existsSync} from 'node:fs';
+import {dirname} from 'node:path';
+
+function resolveWpctlPath() {
+    const candidates = [
+        process.env.WPCTL,
+        '/usr/bin/wpctl',
+        '/bin/wpctl',
+        '/usr/local/bin/wpctl',
+    ].filter(Boolean);
+
+    for (const candidate of candidates) {
+        if (existsSync(candidate))
+            return candidate;
+    }
+
+    return '/usr/bin/wpctl';
+}
 
 function runWpctl(args) {
-    return execFileSync('wpctl', args, {encoding: 'utf8'});
+    // Invoke wpctl by absolute path (never a bare name resolved through
+    // PATH) and pin PATH to the wpctl directory plus fixed system
+    // directories instead of inheriting a potentially writable/relative
+    // PATH from the environment.
+    const wpctlPath = resolveWpctlPath();
+    return execFileSync(wpctlPath, args, {
+        encoding: 'utf8',
+        env: {...process.env, PATH: `${dirname(wpctlPath)}:/usr/bin:/bin`},
+    });
 }
 
 function escapeRegExp(value) {
     return value.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+}
+
+function stripVolumeSuffix(name) {
+    // Remove a trailing " [vol: …]" suffix (wpctl annotates volumes that
+    // way) with plain string scans instead of a regex, whose quantified
+    // character class backtracked on long device names.
+    const trimmed = name.trimEnd();
+    const volIndex = trimmed.lastIndexOf('[vol:');
+    if (volIndex <= 0 || !trimmed.endsWith(']'))
+        return trimmed;
+
+    if (!/\s/.test(trimmed[volIndex - 1]))
+        return trimmed;
+
+    const volume = trimmed.slice(volIndex + '[vol:'.length, -1);
+    if (!volume || volume.includes(']'))
+        return trimmed;
+
+    return trimmed.slice(0, volIndex).trimEnd();
 }
 
 function parseStatusEntries(output, sectionName) {
@@ -14,7 +59,8 @@ function parseStatusEntries(output, sectionName) {
     let inAudioSection = false;
     let currentSection = '';
 
-    for (const line of lines) {
+    for (const rawLine of lines) {
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
         const trimmed = line.trim();
         if (trimmed === 'Audio') {
             inAudioSection = true;
@@ -37,16 +83,36 @@ function parseStatusEntries(output, sectionName) {
         if (currentSection !== sectionName)
             continue;
 
-        const entryMatch = line.match(
-            /^\s*│\s*(\*)?\s*(\d+)\.\s+(.+?)(?:\s+\[vol:[^\]]+\])?\s*$/u
-        );
-        if (!entryMatch)
+        // Parse "<ws>│ [<ws>] [*] <id>.<ws+><name>" by index scan, not
+        // regex: adjacent `\s*` quantifiers around the optional '*'
+        // group backtracked super-linearly on long non-matching lines.
+        let rest = line.trimStart();
+        if (!rest.startsWith('│'))
+            continue;
+        rest = rest.slice(1).trimStart();
+        let isDefault = false;
+        if (rest.startsWith('*')) {
+            isDefault = true;
+            rest = rest.slice(1).trimStart();
+        }
+        let digitEnd = 0;
+        while (digitEnd < rest.length &&
+            rest[digitEnd] >= '0' && rest[digitEnd] <= '9')
+            digitEnd++;
+        if (digitEnd === 0 || rest[digitEnd] !== '.')
+            continue;
+        const id = Number.parseInt(rest.slice(0, digitEnd), 10);
+        rest = rest.slice(digitEnd + 1);
+        if (!rest || !/\s/.test(rest[0]))
+            continue;
+        const listedName = rest.trimStart();
+        if (!listedName)
             continue;
 
         entries.push({
-            id: Number.parseInt(entryMatch[2], 10),
-            isDefault: !!entryMatch[1],
-            listedName: entryMatch[3].trim(),
+            id,
+            isDefault,
+            listedName: stripVolumeSuffix(listedName).trim(),
         });
     }
 

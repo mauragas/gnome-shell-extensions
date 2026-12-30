@@ -51,7 +51,7 @@ function buildHelperStateLabel(snapshot) {
 }
 
 function buildStatusLabel(profile) {
-    const statusLabel = profile.status.replace(/-/gu, ' ');
+    const statusLabel = profile.status.replaceAll('-', ' ');
     return `${summarizeMode(profile.mode)} • ${statusLabel}`;
 }
 
@@ -349,11 +349,11 @@ export default class FolderMirrorExtension extends Extension {
         const syncSubtitle = profileCount === 0
             ? 'No profiles'
             : `${this._snapshot.counts.healthy} healthy`;
-        const pauseSubtitle = profileCount === 0
-            ? 'No profiles'
-            : pausedCount === profileCount
-                ? 'All paused'
-                : `${activeCount} active`;
+        let pauseSubtitle = `${activeCount} active`;
+        if (profileCount === 0)
+            pauseSubtitle = 'No profiles';
+        else if (pausedCount === profileCount)
+            pauseSubtitle = 'All paused';
         const resumeSubtitle = pausedCount > 0
             ? `${pausedCount} paused`
             : 'None paused';
@@ -634,11 +634,11 @@ export default class FolderMirrorExtension extends Extension {
             x_align: Clutter.ActorAlign.START,
         }));
 
-        const statusClass = profile.status === 'error' || profile.status === 'conflict'
-            ? 'fm-profile-subtitle fm-status-error'
-            : profile.status === 'paused'
-                ? 'fm-profile-subtitle fm-status-warning'
-                : 'fm-profile-subtitle';
+        let statusClass = 'fm-profile-subtitle';
+        if (profile.status === 'error' || profile.status === 'conflict')
+            statusClass = 'fm-profile-subtitle fm-status-error';
+        else if (profile.status === 'paused')
+            statusClass = 'fm-profile-subtitle fm-status-warning';
         textBox.add_child(new St.Label({
             text: buildStatusLabel(profile),
             style_class: statusClass,

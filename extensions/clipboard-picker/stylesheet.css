@@ -1,4 +1,7 @@
 /* Clipboard Picker */
+/* Clipboard Picker — GNOME Shell (St) CSS: `spacing`, `selected-color`
+   and `selection-background-color` are St properties, and the
+   translucent white text sits on the dark .cp-panel background. */
 
 .cp-panel-icon-disabled {
     color: rgba(255, 255, 255, 0.38);
@@ -66,6 +69,32 @@
 .cp-tab-active {
     background-color: rgba(120, 174, 237, 0.22);
     color: rgba(180, 210, 255, 0.97);
+}
+
+/* "Clear History" button at the right end of the tabs row (History tab
+   only); turns red with the "Confirm Clear" label when armed. */
+.cp-clear-history-btn {
+    padding: 5px 10px;
+    border-radius: 50px;
+    background-color: rgba(255, 255, 255, 0.07);
+    color: rgba(255, 255, 255, 0.75);
+    font-size: 12px;
+    font-weight: 600;
+    transition-duration: 150ms;
+}
+
+.cp-clear-history-btn:hover {
+    background-color: rgba(237, 80, 80, 0.18);
+    color: rgba(255, 190, 190, 0.97);
+}
+
+.cp-clear-history-confirm {
+    background-color: rgba(237, 80, 80, 0.28);
+    color: rgba(255, 205, 205, 0.98);
+}
+
+.cp-clear-history-confirm:hover {
+    background-color: rgba(237, 80, 80, 0.38);
 }
 
 .cp-list-scroll {

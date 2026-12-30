@@ -29,7 +29,7 @@ export const DEFAULT_HISTORY_LIMIT = 100;
 export const HISTORY_MAX_AGE_DISABLED_HOURS = 0;
 export const MAX_HISTORY_MAX_AGE_HOURS = 8760; // 365 days
 export const DEFAULT_HISTORY_MAX_AGE_HOURS = HISTORY_MAX_AGE_DISABLED_HOURS;
-export const MS_PER_HOUR = 3600_000;
+export const MS_PER_HOUR = 3_600_000;
 export const HOURS_PER_DAY = 24;
 
 let idCounter = 0;
@@ -191,8 +191,210 @@ export function deserialize(contents) {
     }
 }
 
-export function serialize(state) {
-    return JSON.stringify(normalizeState(state), null, 2);
+export function serialize(state, settingsSnapshot = null) {
+    const normalized = normalizeState(state);
+    const snapshot = settingsSnapshot
+        ? sanitizeSettingsSnapshot(settingsSnapshot)
+        : null;
+    if (!snapshot || Object.keys(snapshot).length === 0)
+        return JSON.stringify(normalized, null, 2);
+    // Sync-file form: the settings snapshot rides along in its own
+    // section (see parseSyncFile). The built-in store file is written
+    // without one (legacy shape: {version, favorites, history}).
+    return JSON.stringify({
+        version: STORE_VERSION,
+        settings: snapshot,
+        favorites: normalized.favorites,
+        history: normalized.history,
+    }, null, 2);
+}
+
+// ── Sync file (single-file backup/restore) ─────────────────────────────
+// With a sync file configured (`sync-file-path` GSettings key — the
+// bootstrap pointer, deliberately not stored in the file itself), all
+// persistent state lives in that one JSON file: favorites + history
+// plus a `settings` snapshot of the portable extension settings.
+// GSettings stays the runtime source of truth; the snapshot is pushed
+// into GSettings at extension startup and written back (debounced by
+// the host processes) when settings change. The built-in store file
+// (~/.local/share/clipboard-picker/clipboard.json) is the fallback
+// whenever no sync file is configured, a switch to an existing sync
+// file is pending restart, or the sync file is unreadable/blocked.
+
+// File name a folder selection resolves to: choosing a directory means
+// `<folder>/clipboard.json`, so users pick where the sync file lives,
+// not its name. Keep in sync with STORE_FILE_NAME in storage.js.
+export const SYNC_FILE_NAME = 'clipboard.json';
+
+// Portable settings persisted in the sync file's settings section.
+// Deliberately excluded: `sync-file-path` (bootstrap pointer) and
+// `sync-file-switch-pending` (internal restart handshake).
+export const SNAPSHOT_BOOL_KEYS = [
+    'enable-history',
+    'show-panel-icon',
+    'clear-history-on-startup',
+];
+export const SNAPSHOT_INT_KEYS = [
+    'history-limit',
+    'history-max-age-hours',
+];
+export const SNAPSHOT_STRV_KEYS = [
+    'open-picker',
+];
+export const SETTINGS_SNAPSHOT_KEYS = [
+    ...SNAPSHOT_BOOL_KEYS,
+    ...SNAPSHOT_INT_KEYS,
+    ...SNAPSHOT_STRV_KEYS,
+];
+
+function isPlainObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Keep only known snapshot keys with correctly-typed values (ints are
+ * clamped to their supported ranges). Unknown/future keys are dropped
+ * for forward compatibility; a missing key keeps its GSettings value.
+ */
+export function sanitizeSettingsSnapshot(raw) {
+    if (!isPlainObject(raw))
+        return {};
+    const snapshot = {};
+    for (const key of SNAPSHOT_BOOL_KEYS) {
+        if (typeof raw[key] === 'boolean')
+            snapshot[key] = raw[key];
+    }
+    for (const key of SNAPSHOT_INT_KEYS) {
+        const value = raw[key];
+        if (typeof value !== 'number' || !Number.isFinite(value))
+            continue;
+        snapshot[key] = key === 'history-limit'
+            ? clampHistoryLimit(value)
+            : clampHistoryMaxAgeHours(value);
+    }
+    for (const key of SNAPSHOT_STRV_KEYS) {
+        const value = raw[key];
+        if (Array.isArray(value) &&
+            value.every(item => typeof item === 'string'))
+            snapshot[key] = value.filter(isPlausibleAccelerator);
+    }
+    return snapshot;
+}
+
+/**
+ * Plausibility check for an accelerator string from a sync file:
+ * optional `<Modifier>` groups followed by a non-empty, whitespace-free
+ * key name. This is not a full Gtk.accelerator_parse (the pure store
+ * layer cannot import Gtk), but it drops empty/garbled entries that
+ * would otherwise fail keybinding registration silently. `~other`-style
+ * key names with spaces or unbalanced brackets are rejected.
+ */
+export function isPlausibleAccelerator(value) {
+    if (typeof value !== 'string')
+        return false;
+    const trimmed = value.trim();
+    if (!trimmed || /\s/.test(trimmed))
+        return false;
+    return /^(<[^<>\s]+>)+[^\s<>]+$/.test(trimmed) ||
+        /^[^\s<>]+$/.test(trimmed);
+}
+
+/**
+ * Decide which file is the active store from probe facts (pure, so
+ * storage.js resolution can be unit-tested). A configured sync path
+ * that exists but is not a valid regular file is blocked (built-in
+ * fallback, sync file never overwritten); a missing sync file counts
+ * as sync mode (it will be created on the next write).
+ */
+export function decideSyncTarget({
+    syncPath = '',
+    pending = false,
+    exists = false,
+    isRegular = false,
+    valid = false,
+} = {}) {
+    if (!syncPath || pending)
+        return {kind: 'builtin', blocked: false};
+    if (exists && !isRegular)
+        return {kind: 'builtin', blocked: true};
+    if (exists && isRegular && !valid)
+        return {kind: 'builtin', blocked: true};
+    return {kind: 'sync', blocked: false};
+}
+
+/**
+ * Expand a leading `~/` (and bare `~`) in a user-typed path. A plain
+ * relative path is anchored to the home directory when one is given:
+ * Shell and Preferences run with different working directories, so an
+ * unanchored relative path could silently resolve to different files
+ * per process. (`~other/...` stays untouched — unsupported.)
+ */
+export function expandHomePath(path, homeDir) {
+    const trimmed = typeof path === 'string' ? path.trim() : '';
+    if (!trimmed || !homeDir)
+        return trimmed;
+    if (trimmed === '~')
+        return homeDir;
+    if (trimmed.startsWith('~/'))
+        return homeDir.endsWith('/')
+            ? `${homeDir}${trimmed.slice(2)}`
+            : `${homeDir}/${trimmed.slice(2)}`;
+    if (trimmed.startsWith('/') || trimmed.startsWith('~'))
+        return trimmed;
+    return homeDir.endsWith('/')
+        ? `${homeDir}${trimmed}`
+        : `${homeDir}/${trimmed}`;
+}
+
+/**
+ * Resolve a path to the sync *file* it denotes: a directory path gains
+ * SYNC_FILE_NAME, anything else is unchanged. Whether the path is a
+ * directory is the caller's to determine (storage.js queries Gio; the
+ * Preferences UI and tests pass it directly).
+ */
+export function resolveSyncPath(path, isDirectory, homeDir) {
+    const expanded = expandHomePath(path, homeDir);
+    if (!expanded)
+        return '';
+    if (!isDirectory)
+        return expanded;
+    return expanded.endsWith('/')
+        ? `${expanded}${SYNC_FILE_NAME}`
+        : `${expanded}/${SYNC_FILE_NAME}`;
+}
+
+/**
+ * Parse + validate sync-file contents. Accepts both the sync form
+ * ({version, settings, favorites, history}) and the legacy built-in
+ * form ({version, favorites, history}, no settings section), so an
+ * existing clipboard.json copied into a sync folder can be restored.
+ * Entries are normalized exactly like the built-in store.
+ * @returns {{ok:true, state:object, settings:object} | {ok:false, error:string}}
+ */
+export function parseSyncFile(text) {
+    if (typeof text !== 'string')
+        return {ok: false, error: 'expected text contents'};
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    } catch (e) {
+        return {ok: false, error: `${e}`};
+    }
+    if (!isPlainObject(parsed))
+        return {ok: false, error: 'expected a JSON object'};
+    if (parsed.version !== undefined && parsed.version !== STORE_VERSION)
+        return {ok: false, error: `unsupported version: ${parsed.version}`};
+    if (parsed.favorites !== undefined && !Array.isArray(parsed.favorites))
+        return {ok: false, error: 'favorites is not an array'};
+    if (parsed.history !== undefined && !Array.isArray(parsed.history))
+        return {ok: false, error: 'history is not an array'};
+    if (parsed.settings !== undefined && !isPlainObject(parsed.settings))
+        return {ok: false, error: 'settings is not an object'};
+    return {
+        ok: true,
+        state: normalizeState(parsed),
+        settings: sanitizeSettingsSnapshot(parsed.settings ?? {}),
+    };
 }
 
 export function findEntryByText(entries, text) {

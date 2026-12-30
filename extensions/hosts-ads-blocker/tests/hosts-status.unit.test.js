@@ -156,4 +156,7 @@ test('formatCount groups thousands and handles edge values', () => {
     assert.equal(formatCount(1500.9), '1,500');
     assert.equal(formatCount(null), '—');
     assert.equal(formatCount(undefined), '—');
+    // Magnitudes whose String() form uses exponent notation must not be
+    // grouped (the digits guard returns the plain string instead).
+    assert.equal(formatCount(1e21), '1e+21');
 });

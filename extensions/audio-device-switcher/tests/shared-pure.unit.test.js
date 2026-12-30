@@ -59,6 +59,19 @@ test('parseColonFile parses tab-separated ALSA ELD files', () => {
     ]));
 });
 
+test('parseColonFile handles CRLF line endings', () => {
+    const parsed = parseColonFile(
+        'monitor_present: 1\r\n' +
+        'monitor_name\t\tDELL U3219Q\r\n' +
+        'eld_valid: 1\r\n');
+
+    assert.deepEqual(parsed, new Map([
+        ['monitor_present', '1'],
+        ['monitor_name', 'DELL U3219Q'],
+        ['eld_valid', '1'],
+    ]));
+});
+
 test('WirePlumber config helpers sanitize filenames and escape SPA-JSON values', () => {
     assert.equal(sanitizeDeviceKey('name:Example Monitor/DP-8'), 'name-Example-Monitor-DP-8');
     assert.equal(

@@ -50,7 +50,7 @@ export function inferExcludeRuleType(pattern) {
     if (typeof pattern !== 'string' || !pattern.trim())
         return 'name';
 
-    if (/[*?\[]/.test(pattern))
+    if (pattern.includes('*') || pattern.includes('?') || pattern.includes('['))
         return 'glob';
 
     if (pattern.includes('/'))
@@ -125,7 +125,9 @@ export function parseExcludeRulesFromLines(text) {
         if (!line || line.startsWith('#'))
             continue;
 
-        const match = line.match(/^(name|path|glob)\s*:\s*(.+)$/u);
+        // `\S.*` (instead of `\s*(.+)`) anchors the value at its first
+        // non-space character, removing the overlapping quantifiers.
+        const match = /^(name|path|glob)\s*:\s*(\S.*)$/u.exec(line);
         if (match) {
             rawRules.push({
                 type: match[1],

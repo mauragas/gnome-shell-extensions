@@ -72,7 +72,9 @@ function pruneRemovedDevices(devices, lookupById) {
     if (typeof lookupById !== 'function')
         return devices;
 
-    for (const id of [...devices.keys()]) {
+    // Deleting the current key while iterating a Map is well-defined:
+    // not-yet-visited keys are still visited, visited ones are not revisited.
+    for (const id of devices.keys()) {
         if (!lookupById(id))
             devices.delete(id);
     }

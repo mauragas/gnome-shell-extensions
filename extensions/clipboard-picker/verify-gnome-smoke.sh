@@ -245,6 +245,8 @@ verify_schema_keys() {
         history-limit \
         clear-history-on-startup \
         history-max-age-hours \
+        sync-file-path \
+        sync-file-switch-pending \
         open-picker; do
         printf '%s\n' "$keys" | grep -Fx "$required_key" >/dev/null ||
             fail "Missing expected GSettings key: $required_key"

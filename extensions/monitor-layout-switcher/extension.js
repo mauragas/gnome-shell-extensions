@@ -132,13 +132,16 @@ function createLayoutCard(layoutDef, isActive, onActivate, options = {}) {
     box.add_child(label);
 
     // Always add the badge label so every card in a row keeps the same height.
+    let badgeClass = 'mls-layout-badge mls-layout-badge-empty';
+    if (options.badge) {
+        badgeClass = options.unavailable
+            ? 'mls-layout-badge mls-layout-badge-error'
+            : 'mls-layout-badge';
+    }
+
     box.add_child(new St.Label({
         text: options.badge ?? '',
-        style_class: options.badge
-            ? (options.unavailable
-                ? 'mls-layout-badge mls-layout-badge-error'
-                : 'mls-layout-badge')
-            : 'mls-layout-badge mls-layout-badge-empty',
+        style_class: badgeClass,
         x_align: Clutter.ActorAlign.CENTER,
     }));
 
@@ -849,7 +852,7 @@ export default class MonitorLayoutSwitcher extends Extension {
             });
             saveIcon.connect('clicked', () => {
                 menu.close();
-                this._saveCurrentLayout();
+                void this._saveCurrentLayout();
             });
             headerRow.add_child(saveIcon);
         }
@@ -886,7 +889,7 @@ export default class MonitorLayoutSwitcher extends Extension {
             for (const layout of otherLayouts) {
                 const status = cardStatus(layout, currentState);
                 const card = createLayoutCard(layout, false, () => {
-                    this._applyLayout(layout);
+                    void this._applyLayout(layout);
                 }, {
                     badge: status.badge,
                     unavailable: status.unavailable,

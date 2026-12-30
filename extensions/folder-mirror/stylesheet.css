@@ -1,3 +1,6 @@
+/* GNOME Shell (St) CSS: `spacing`/`icon-size` are St properties and
+   StIcon/StLabel are shell actor types; text sits on the shell
+   popup-menu background. */
 .fm-profile-subtitle,
 .fm-profile-path {
     color: rgba(255, 255, 255, 0.72);

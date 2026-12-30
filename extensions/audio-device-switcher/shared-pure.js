@@ -6,15 +6,26 @@ export function parseColonFile(text) {
     const values = new Map();
 
     for (const line of text.split('\n')) {
-        const match = line.match(/^([^:\t]+?)(?::\s*|\t+)(.*)$/);
-        if (!match)
+        // The separator is whichever of ':' or a tab comes first; the
+        // surrounding whitespace is trimmed below, so no regex (and no
+        // backtracking over the non-greedy key) is needed.
+        const colonIndex = line.indexOf(':');
+        const tabIndex = line.indexOf('\t');
+        let separatorIndex;
+        if (colonIndex === -1)
+            separatorIndex = tabIndex;
+        else if (tabIndex === -1)
+            separatorIndex = colonIndex;
+        else
+            separatorIndex = Math.min(colonIndex, tabIndex);
+        if (separatorIndex === -1)
             continue;
 
-        const key = match[1].trim();
+        const key = line.slice(0, separatorIndex).trim();
         if (!key)
             continue;
 
-        values.set(key, match[2].trim());
+        values.set(key, line.slice(separatorIndex + 1).trim());
     }
 
     return values;

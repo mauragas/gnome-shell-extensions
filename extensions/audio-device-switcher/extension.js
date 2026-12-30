@@ -1316,12 +1316,7 @@ export default class AudioDeviceSwitcher extends Extension {
         };
     }
 
-    _syncStabilizedOutputs({reason = 'settings update', allowRestart = true} = {}) {
-        if (!this._settings)
-            return;
-
-        const next = this._getStabilizedOutputSet();
-        const previous = this._stabilizedOutputKeys ?? new Set();
+    _removeObsoleteStabilityConfigs(previous, next) {
         let changed = false;
 
         for (const deviceKey of previous) {
@@ -1335,6 +1330,12 @@ export default class AudioDeviceSwitcher extends Extension {
                 console.error(`[ADS] Failed to remove WP stability config: ${e.message}`);
             }
         }
+
+        return changed;
+    }
+
+    _writeStabilityConfigs(next) {
+        let changed = false;
 
         for (const deviceKey of next) {
             const dev = this._findOutputDevice(deviceKey);
@@ -1351,9 +1352,21 @@ export default class AudioDeviceSwitcher extends Extension {
             }
         }
 
+        return changed;
+    }
+
+    _syncStabilizedOutputs({reason = 'settings update', allowRestart = true} = {}) {
+        if (!this._settings)
+            return;
+
+        const next = this._getStabilizedOutputSet();
+        const previous = this._stabilizedOutputKeys ?? new Set();
+        const removedChanged = this._removeObsoleteStabilityConfigs(previous, next);
+        const writtenChanged = this._writeStabilityConfigs(next);
+
         this._stabilizedOutputKeys = next;
 
-        if (!changed)
+        if (!removedChanged && !writtenChanged)
             return;
 
         if (!allowRestart) {
@@ -2106,6 +2119,62 @@ export default class AudioDeviceSwitcher extends Extension {
 
     // ── WirePlumber restart check ────────────────────────────────────────
 
+    _preferredSinkIsHiddenOrDisabled(preferredSink, preferredDevice) {
+        // The exact-key check covers devices that are currently absent;
+        // the alias-aware check covers stored keys that are legacy
+        // aliases of a live device.
+        if (this._getHiddenSet('output').has(preferredSink) ||
+            this._getDisabledSet('output').has(preferredSink))
+            return true;
+
+        if (!preferredDevice)
+            return false;
+
+        return this._setHasDevice(this._getHiddenSet('output'), preferredDevice, 'output') ||
+            this._setHasDevice(this._getDisabledSet('output'), preferredDevice, 'output');
+    }
+
+    _handlePresentPreferredSink(preferredSink, preferredDevice) {
+        if (this._isBluetoothDevice(preferredDevice, 'output'))
+            this._preferredSinkIsBluetooth = true;
+
+        if (this._wentThroughRestart && !this._restartRestoreTriggered) {
+            this._restartRestoreTriggered = true;
+            this._logDebug('Preferred output returned after restart — forcing immediate restore');
+            this._applyPreferredSink(preferredSink, {force: true});
+        }
+        this._wpRestartCount = 0;
+    }
+
+    _onWpRestartTimeout(preferredSink) {
+        this._wpRestartTimeout = null;
+        if (this._findOutputDevice(preferredSink)) {
+            // Device appeared. Use force=true only when ADS triggered
+            // the WP restart — the port/profile may not be active even
+            // though the stream name matches. On normal startup (no ADS
+            // restart) force=false avoids disrupting media playback.
+            const force = this._wentThroughRestart;
+            this._wentThroughRestart = false;
+            this._wpRestartCount = 0;
+            this._applyPreferredSink(preferredSink, {force});
+            return GLib.SOURCE_REMOVE;
+        }
+
+        if (this._preferredSinkIsBluetooth ||
+            this._preferredSinkLooksBluetooth(preferredSink)) {
+            this._logDebug(`[ADS] Bluetooth preferred output "${preferredSink}" ` +
+                'still not present — not restarting WirePlumber.');
+            return GLib.SOURCE_REMOVE;
+        }
+
+        this._wpRestartCount++;
+        console.log(`[ADS] Restarting WirePlumber... ` +
+            `[attempt ${this._wpRestartCount}/3]`);
+        this._wentThroughRestart = true;
+        this._restartWirePlumberWithRestore('missing preferred output');
+        return GLib.SOURCE_REMOVE;
+    }
+
     _scheduleWpCheck() {
         if (!this._settings.get_boolean('auto-apply')) return;
         if (!this._settings.get_boolean('wireplumber-restart')) return;
@@ -2115,27 +2184,13 @@ export default class AudioDeviceSwitcher extends Extension {
 
         const preferredDevice = this._findOutputDevice(preferredSink);
 
-        // Skip if preferred sink is hidden or disabled. The exact-key check
-        // covers devices that are currently absent; the alias-aware check
-        // covers stored keys that are legacy aliases of a live device.
-        if (this._getHiddenSet('output').has(preferredSink) ||
-            this._getDisabledSet('output').has(preferredSink) ||
-            (preferredDevice &&
-                (this._setHasDevice(this._getHiddenSet('output'), preferredDevice, 'output') ||
-                 this._setHasDevice(this._getDisabledSet('output'), preferredDevice, 'output'))))
+        // Skip if preferred sink is hidden or disabled.
+        if (this._preferredSinkIsHiddenOrDisabled(preferredSink, preferredDevice))
             return;
 
         // Preferred sink already exists — nothing to do
         if (preferredDevice) {
-            if (this._isBluetoothDevice(preferredDevice, 'output'))
-                this._preferredSinkIsBluetooth = true;
-
-            if (this._wentThroughRestart && !this._restartRestoreTriggered) {
-                this._restartRestoreTriggered = true;
-                this._logDebug('Preferred output returned after restart — forcing immediate restore');
-                this._applyPreferredSink(preferredSink, {force: true});
-            }
-            this._wpRestartCount = 0;
+            this._handlePresentPreferredSink(preferredSink, preferredDevice);
             return;
         }
 
@@ -2176,33 +2231,6 @@ export default class AudioDeviceSwitcher extends Extension {
             `— scheduling WP restart check (5s) ` +
             `[attempt ${this._wpRestartCount + 1}/3]`);
         this._wpRestartTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000,
-            () => {
-                this._wpRestartTimeout = null;
-                if (this._findOutputDevice(preferredSink)) {
-                    // Device appeared. Use force=true only when ADS triggered
-                    // the WP restart — the port/profile may not be active even
-                    // though the stream name matches. On normal startup (no ADS
-                    // restart) force=false avoids disrupting media playback.
-                    const force = this._wentThroughRestart;
-                    this._wentThroughRestart = false;
-                    this._wpRestartCount = 0;
-                    this._applyPreferredSink(preferredSink, {force});
-                    return GLib.SOURCE_REMOVE;
-                }
-
-                if (this._preferredSinkIsBluetooth ||
-                    this._preferredSinkLooksBluetooth(preferredSink)) {
-                    this._logDebug(`[ADS] Bluetooth preferred output "${preferredSink}" ` +
-                        'still not present — not restarting WirePlumber.');
-                    return GLib.SOURCE_REMOVE;
-                }
-
-                this._wpRestartCount++;
-                console.log(`[ADS] Restarting WirePlumber... ` +
-                    `[attempt ${this._wpRestartCount}/3]`);
-                this._wentThroughRestart = true;
-                this._restartWirePlumberWithRestore('missing preferred output');
-                return GLib.SOURCE_REMOVE;
-            });
+            () => this._onWpRestartTimeout(preferredSink));
     }
 }

@@ -34,6 +34,34 @@
       <description>Automatically delete history entries older than this many hours. 0 disables age-based cleanup (entries are kept until the history limit evicts them or history is cleared manually). Favorites are never deleted by age cleanup.</description>
     </key>
 
+    <key name="sync-file-path" type="s">
+      <default>''</default>
+      <summary>Sync file path</summary>
+      <description>Path to a single JSON file holding all favorites, history, and a settings snapshot — handy for backups and syncing between machines (e.g. in a synced folder). A folder path (an existing directory, or one ending in /) resolves to clipboard.json inside that folder. Empty means the built-in store at ~/.local/share/clipboard-picker/clipboard.json. This key is the bootstrap pointer and is deliberately not stored inside the sync file itself, so it can be set once after a reinstall to point at an existing backup file. Switching to an existing sync file takes effect after GNOME Shell/the extension restarts; creating a new one takes effect immediately.</description>
+    </key>
+
+    <!-- Internal: set by Preferences before pointing sync-file-path at an
+         existing file, cleared by the extension at next startup. While set,
+         reads/writes fall back to the built-in store so the still-running
+         extension cannot overwrite the restore source before the restart
+         applies its contents. Not part of the settings snapshot. -->
+    <key name="sync-file-switch-pending" type="b">
+      <default>false</default>
+      <summary>Sync file switch pending restart</summary>
+      <description>Internal handshake: true while a switch to an existing sync file awaits an extension restart. The extension falls back to the built-in store meanwhile and clears this at startup</description>
+    </key>
+
+    <!-- Internal: set by the extension while it pushes a sync-file
+         settings snapshot into GSettings, cleared right after. Both
+         processes check it so a snapshot-applied enable-history=false
+         does not trigger the history-wipe or cap handlers in either
+         process. Not part of the settings snapshot. -->
+    <key name="sync-snapshot-applying" type="b">
+      <default>false</default>
+      <summary>Sync snapshot being applied</summary>
+      <description>Internal cross-process handshake: true while the extension applies a sync-file settings snapshot, so neither process treats the restored values as user toggles (in particular, restoring enable-history=false must not wipe the just-restored history)</description>
+    </key>
+
     <key name="open-picker" type="as">
       <default>['&lt;Super&gt;v']</default>
       <summary>Open the clipboard picker</summary>

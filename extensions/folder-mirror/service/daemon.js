@@ -8,7 +8,6 @@ import GLibUnix from 'gi://GLibUnix';
 
 import {
     DBUS_ERROR_NAME,
-    DBUS_INTERFACE_NAME,
     DBUS_OBJECT_PATH,
     DBUS_SERVICE_NAME,
     SERVICE_DBUS_XML,
@@ -71,21 +70,22 @@ function quoteArg(arg) {
     if (/^[a-zA-Z0-9_./:-]+$/u.test(arg))
         return arg;
 
-    return `'${String(arg).replace(/'/gu, `'"'"'`)}'`;
+    return `'${String(arg).replaceAll("'", "'\"'\"'")}'`;
 }
 
 class FolderMirrorDaemon {
+    _profiles = [];
+    _globalExcludes = [];
+    _recentErrors = [];
+    _helperState = 'starting';
+
     constructor(settings, mainLoop) {
         this._settings = settings;
         this._mainLoop = mainLoop;
-        this._profiles = [];
-        this._globalExcludes = [];
         this._config = loadHelperConfigFromSettings(settings);
         this._runtimeProfiles = new Map();
         this._activeRuns = new Set();
-        this._recentErrors = [];
         this._startedAt = new Date().toISOString();
-        this._helperState = 'starting';
         this._snapshotJson = serializeSnapshot(buildSnapshot({
             helperState: this._helperState,
             startedAt: this._startedAt,
@@ -325,6 +325,35 @@ class FolderMirrorDaemon {
         this._runtimeProfiles = nextRuntimeProfiles;
     }
 
+    _refreshRuntimePathIssue(profile, runtimeEntry) {
+        const pathIssueMessage = this._getPathIssueMessage(profile);
+
+        if (pathIssueMessage) {
+            if (runtimeEntry.pathIssueMessage !== pathIssueMessage ||
+                runtimeEntry.status !== 'error' ||
+                runtimeEntry.lastError !== pathIssueMessage) {
+                runtimeEntry.pathIssueMessage = pathIssueMessage;
+                runtimeEntry.status = 'error';
+                runtimeEntry.lastError = pathIssueMessage;
+                return {handled: true, didChange: true};
+            }
+            return {handled: true, didChange: false};
+        }
+
+        if (!runtimeEntry.pathIssueMessage)
+            return {handled: false, didChange: false};
+
+        const clearedMessage = runtimeEntry.pathIssueMessage;
+        runtimeEntry.pathIssueMessage = null;
+        if (runtimeEntry.lastError === clearedMessage)
+            runtimeEntry.lastError = null;
+        runtimeEntry.status = this._deriveRestingStatus(profile, {
+            ...runtimeEntry,
+            status: 'idle',
+        });
+        return {handled: true, didChange: true};
+    }
+
     _refreshRuntimeStatuses() {
         let didChange = false;
 
@@ -334,32 +363,10 @@ class FolderMirrorDaemon {
                 continue;
 
             if (!this._activeRuns.has(profile.id)) {
-                const pathIssueMessage = this._getPathIssueMessage(profile);
-
-                if (pathIssueMessage) {
-                    if (runtimeEntry.pathIssueMessage !== pathIssueMessage ||
-                        runtimeEntry.status !== 'error' ||
-                        runtimeEntry.lastError !== pathIssueMessage) {
-                        runtimeEntry.pathIssueMessage = pathIssueMessage;
-                        runtimeEntry.status = 'error';
-                        runtimeEntry.lastError = pathIssueMessage;
-                        didChange = true;
-                    }
+                const pathIssue = this._refreshRuntimePathIssue(profile, runtimeEntry);
+                didChange = didChange || pathIssue.didChange;
+                if (pathIssue.handled)
                     continue;
-                }
-
-                if (runtimeEntry.pathIssueMessage) {
-                    const clearedMessage = runtimeEntry.pathIssueMessage;
-                    runtimeEntry.pathIssueMessage = null;
-                    if (runtimeEntry.lastError === clearedMessage)
-                        runtimeEntry.lastError = null;
-                    runtimeEntry.status = this._deriveRestingStatus(profile, {
-                        ...runtimeEntry,
-                        status: 'idle',
-                    });
-                    didChange = true;
-                    continue;
-                }
             }
 
             const nextStatus = this._deriveRestingStatus(profile, runtimeEntry);
@@ -673,8 +680,8 @@ class FolderMirrorDaemon {
 
     _detectConflictSummary(processResult) {
         const combinedOutput = `${processResult.stdout ?? ''}\n${processResult.stderr ?? ''}`;
-        const conflictMatch = combinedOutput.match(/conflict[^\n]*/iu) ??
-            combinedOutput.match(/conflicting[^\n]*/iu);
+        const conflictMatch = /conflict[^\n]*/iu.exec(combinedOutput) ??
+            /conflicting[^\n]*/iu.exec(combinedOutput);
         return conflictMatch
             ? conflictMatch[0].trim()
             : null;
@@ -881,11 +888,7 @@ class FolderMirrorDaemon {
         return createGitIgnoredExcludeRules([...ignoredRelativePaths]);
     }
 
-    async _invokeProfileRun(profileId, {dryRun = false, trigger = 'manual'} = {}) {
-        const profile = this._assertProfileCanStartRun(profileId);
-
-        const runtimeEntry = this._getProfileRuntimeEntry(profileId);
-        let processFailureStatus = 'error';
+    _beginProfileRun(profile, runtimeEntry, profileId, trigger) {
         this._activeRuns.add(profileId);
         if (runtimeEntry) {
             runtimeEntry.showSyncWhileRunning = trigger !== 'watch';
@@ -897,6 +900,132 @@ class FolderMirrorDaemon {
             runtimeEntry.lastConflictSummary = null;
         }
         this._publishSnapshot();
+    }
+
+    async _shouldRunTwoWayPreflight(profile, dryRun) {
+        if (!dryRun || !isTwoWayMode(profile.mode))
+            return false;
+
+        return !(await this._supportsUnisonDryRun());
+    }
+
+    async _runTwoWayPreflight(profile, runtimeEntry, gitIgnoredExcludeRules) {
+        if (runtimeEntry) {
+            runtimeEntry.lastError = null;
+            runtimeEntry.lastConflictSummary = null;
+            runtimeEntry.status = this._deriveRestingStatus(profile, runtimeEntry);
+        }
+
+        const summary = await this._buildTwoWayPreflightSummary(
+            profile,
+            gitIgnoredExcludeRules
+        );
+        this._log('info', `Completed preflight preview for ${profile.name}.`);
+        return {
+            ok: true,
+            exitStatus: 0,
+            stdout: '',
+            stderr: '',
+            summary,
+        };
+    }
+
+    async _runSyncWithArchiveRetry(profile, runOptions) {
+        let processResult = await this._runSyncCommand(profile, runOptions);
+
+        if (!processResult.ok &&
+            isTwoWayMode(profile.mode) &&
+            isUnisonArchiveCorruptionError(`${processResult.stdout}\n${processResult.stderr}`)) {
+            this._log(
+                'warn',
+                `${profile.name} has a corrupted Unison archive; rebuilding it with -ignorearchives and retrying.`
+            );
+            processResult = await this._runSyncCommand(profile, {
+                ...runOptions,
+                ignoreArchives: true,
+            });
+        }
+
+        return processResult;
+    }
+
+    _processFailureError(profile, runtimeEntry, processResult, conflictSummary) {
+        const failureMessage = this._trimOutput(processResult.stderr || processResult.stdout) ||
+            `${profile.name} exited with status ${processResult.exitStatus}.`;
+        if (runtimeEntry)
+            runtimeEntry.lastError = failureMessage;
+
+        const processError = new Error(failureMessage);
+        processError._folderMirrorStatus = conflictSummary ? 'conflict' : 'error';
+        return processError;
+    }
+
+    _recordSyncSuccess(profile, runtimeEntry, {
+        dryRun,
+        trigger,
+        hadVisibleChanges,
+        conflictSummary,
+        finishedAt,
+    }) {
+        if (!runtimeEntry)
+            return;
+
+        runtimeEntry.lastError = null;
+        if (!dryRun) {
+            runtimeEntry.lastSuccessfulSyncAt = finishedAt;
+            const watchState = updateWatchRunState(runtimeEntry, {
+                trigger,
+                hadChanges: hadVisibleChanges,
+                baseIntervalSeconds: this._config.watchIntervalSeconds,
+            });
+            runtimeEntry.consecutiveNoChangeRuns = watchState.consecutiveNoChangeRuns;
+            runtimeEntry.nextWatchAt = watchState.nextWatchAt;
+            runtimeEntry.syncPulseUntil = watchState.syncPulseUntil;
+        }
+        runtimeEntry.showSyncWhileRunning = false;
+        runtimeEntry.status = conflictSummary
+            ? 'conflict'
+            : deriveRuntimeStatus({
+                enabled: profile.enabled,
+                paused: profile.paused,
+                watchMode: profile.watchMode,
+                autoStartHelper: this._config.autoStartHelper,
+                previousStatus: 'idle',
+                syncPulseUntil: runtimeEntry.syncPulseUntil ?? 0,
+            });
+    }
+
+    _logSyncOutcome(profile, {dryRun, trigger, hadVisibleChanges}) {
+        if (dryRun) {
+            this._log('info', `Dry run completed for ${profile.name}.`);
+        } else if (trigger === 'watch') {
+            if (hadVisibleChanges)
+                this._log('info', `Applied watched changes for ${profile.name}.`);
+            else
+                this._log('debug', `No watched changes detected for ${profile.name}.`);
+        } else {
+            this._log('info', `Sync completed for ${profile.name}.`);
+        }
+    }
+
+    _recordRunFailure(runtimeEntry, error, failureMessage, processFailureStatus) {
+        if (!runtimeEntry)
+            return;
+
+        runtimeEntry.lastRunAt = runtimeEntry.lastRunAt ?? new Date().toISOString();
+        runtimeEntry.lastError = failureMessage;
+        runtimeEntry.showSyncWhileRunning = false;
+        runtimeEntry.consecutiveNoChangeRuns = 0;
+        runtimeEntry.nextWatchAt = Date.now() + this._config.watchIntervalSeconds * 1000;
+        runtimeEntry.status = error?._folderMirrorStatus ?? processFailureStatus;
+    }
+
+    async _invokeProfileRun(profileId, {dryRun = false, trigger = 'manual'} = {}) {
+        const profile = this._assertProfileCanStartRun(profileId);
+        const runtimeEntry = this._getProfileRuntimeEntry(profileId);
+        const processFailureStatus = 'error';
+
+        this._beginProfileRun(profile, runtimeEntry, profileId, trigger);
 
         try {
             this._getDependenciesForProfile(profile);
@@ -904,47 +1033,14 @@ class FolderMirrorDaemon {
             await this._enforceDeleteProtection(profile);
             const gitIgnoredExcludeRules = await this._resolveGitIgnoredExcludeRules(profile);
 
-            if (dryRun && isTwoWayMode(profile.mode) && !await this._supportsUnisonDryRun()) {
-                if (runtimeEntry) {
-                    runtimeEntry.lastError = null;
-                    runtimeEntry.lastConflictSummary = null;
-                    runtimeEntry.status = this._deriveRestingStatus(profile, runtimeEntry);
-                }
+            if (await this._shouldRunTwoWayPreflight(profile, dryRun))
+                return await this._runTwoWayPreflight(profile, runtimeEntry, gitIgnoredExcludeRules);
 
-                const summary = await this._buildTwoWayPreflightSummary(
-                    profile,
-                    gitIgnoredExcludeRules
-                );
-                this._log('info', `Completed preflight preview for ${profile.name}.`);
-                return {
-                    ok: true,
-                    exitStatus: 0,
-                    stdout: '',
-                    stderr: '',
-                    summary,
-                };
-            }
-
-            let processResult = await this._runSyncCommand(profile, {
+            const processResult = await this._runSyncWithArchiveRetry(profile, {
                 dryRun,
                 extraExcludeRules: gitIgnoredExcludeRules,
                 trigger,
             });
-
-            if (!processResult.ok &&
-                isTwoWayMode(profile.mode) &&
-                isUnisonArchiveCorruptionError(`${processResult.stdout}\n${processResult.stderr}`)) {
-                this._log(
-                    'warn',
-                    `${profile.name} has a corrupted Unison archive; rebuilding it with -ignorearchives and retrying.`
-                );
-                processResult = await this._runSyncCommand(profile, {
-                    dryRun,
-                    extraExcludeRules: gitIgnoredExcludeRules,
-                    trigger,
-                    ignoreArchives: true,
-                });
-            }
 
             const conflictSummary = this._detectConflictSummary(processResult);
             const finishedAt = new Date().toISOString();
@@ -955,56 +1051,19 @@ class FolderMirrorDaemon {
                 runtimeEntry.lastConflictSummary = conflictSummary;
             }
 
-            if (!processResult.ok) {
-                const failureMessage = this._trimOutput(processResult.stderr || processResult.stdout) ||
-                    `${profile.name} exited with status ${processResult.exitStatus}.`;
-                processFailureStatus = conflictSummary ? 'conflict' : 'error';
-                if (runtimeEntry) {
-                    runtimeEntry.lastError = failureMessage;
-                }
-                const processError = new Error(failureMessage);
-                processError._folderMirrorStatus = processFailureStatus;
-                throw processError;
-            }
+            if (!processResult.ok)
+                throw this._processFailureError(profile, runtimeEntry, processResult, conflictSummary);
 
-            if (runtimeEntry) {
-                runtimeEntry.lastError = null;
-                if (!dryRun)
-                    runtimeEntry.lastSuccessfulSyncAt = finishedAt;
-                if (!dryRun) {
-                    const watchState = updateWatchRunState(runtimeEntry, {
-                        trigger,
-                        hadChanges: hadVisibleChanges,
-                        baseIntervalSeconds: this._config.watchIntervalSeconds,
-                    });
-                    runtimeEntry.consecutiveNoChangeRuns = watchState.consecutiveNoChangeRuns;
-                    runtimeEntry.nextWatchAt = watchState.nextWatchAt;
-                    runtimeEntry.syncPulseUntil = watchState.syncPulseUntil;
-                }
-                runtimeEntry.showSyncWhileRunning = false;
-                runtimeEntry.status = conflictSummary
-                    ? 'conflict'
-                    : deriveRuntimeStatus({
-                        enabled: profile.enabled,
-                        paused: profile.paused,
-                        watchMode: profile.watchMode,
-                        autoStartHelper: this._config.autoStartHelper,
-                        previousStatus: 'idle',
-                        syncPulseUntil: runtimeEntry.syncPulseUntil ?? 0,
-                    });
-            }
+            this._recordSyncSuccess(profile, runtimeEntry, {
+                dryRun,
+                trigger,
+                hadVisibleChanges,
+                conflictSummary,
+                finishedAt,
+            });
 
             const dryRunSummary = this._buildDryRunSummary(profile, processResult);
-            if (dryRun) {
-                this._log('info', `Dry run completed for ${profile.name}.`);
-            } else if (trigger === 'watch') {
-                if (hadVisibleChanges)
-                    this._log('info', `Applied watched changes for ${profile.name}.`);
-                else
-                    this._log('debug', `No watched changes detected for ${profile.name}.`);
-            } else {
-                this._log('info', `Sync completed for ${profile.name}.`);
-            }
+            this._logSyncOutcome(profile, {dryRun, trigger, hadVisibleChanges});
 
             return {
                 ...processResult,
@@ -1012,14 +1071,7 @@ class FolderMirrorDaemon {
             };
         } catch (error) {
             const failureMessage = error?.message ?? String(error);
-            if (runtimeEntry) {
-                runtimeEntry.lastRunAt = runtimeEntry.lastRunAt ?? new Date().toISOString();
-                runtimeEntry.lastError = failureMessage;
-                runtimeEntry.showSyncWhileRunning = false;
-                runtimeEntry.consecutiveNoChangeRuns = 0;
-                runtimeEntry.nextWatchAt = Date.now() + this._config.watchIntervalSeconds * 1000;
-                runtimeEntry.status = error?._folderMirrorStatus ?? processFailureStatus;
-            }
+            this._recordRunFailure(runtimeEntry, error, failureMessage, processFailureStatus);
 
             this._rememberError(`${profile.name}: ${failureMessage}`);
             this._log('error', `${profile.name} failed: ${failureMessage}`);
@@ -1027,7 +1079,7 @@ class FolderMirrorDaemon {
             throw error;
         } finally {
             this._activeRuns.delete(profileId);
-            if (runtimeEntry && runtimeEntry.status === 'syncing')
+            if (runtimeEntry?.status === 'syncing')
                 runtimeEntry.status = this._deriveRestingStatus(profile, runtimeEntry);
             this._publishSnapshot();
         }
@@ -1052,7 +1104,7 @@ try {
     printerr(error?.stack ?? error?.message ?? String(error));
     exitCode = 1;
 } finally {
-    if (daemon && daemon.exitCode === 0)
+    if (daemon?.exitCode === 0)
         daemon._log('info', 'Folder Mirror helper stopped.');
 }
 

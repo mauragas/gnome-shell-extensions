@@ -45,11 +45,11 @@ function describeSession(capabilities) {
     if (!capabilities)
         return null;
 
-    const renderer = capabilities.renderer === 'xrandr'
-        ? 'X11 (Xorg)'
-        : (capabilities.renderer === 'native'
-            ? 'Wayland (native)'
-            : (capabilities.renderer || 'Unknown'));
+    let renderer = capabilities.renderer || 'Unknown';
+    if (capabilities.renderer === 'xrandr')
+        renderer = 'X11 (Xorg)';
+    else if (capabilities.renderer === 'native')
+        renderer = 'Wayland (native)';
 
     return {
         renderer,
@@ -232,7 +232,8 @@ export default class MonitorLayoutPreferences extends ExtensionPreferences {
         }));
         saveRow.connect('activated', () => {
             const state = readDisplayState();
-            if (!state || !state.monitors.some(monitor => monitor.active))
+            if (!Array.isArray(state?.monitors) ||
+                !state.monitors.some(monitor => monitor.active))
                 return;
 
             const newLayout = createLayoutFromState(state, {

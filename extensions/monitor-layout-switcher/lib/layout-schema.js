@@ -222,12 +222,12 @@ export function connectorKey(connector) {
     if (typeof connector !== 'string' || connector.length === 0)
         return null;
 
-    const match = connector.match(/^([A-Za-z-]+?)-?(\d+)?$/);
+    const match = /^([A-Za-z-]+?)-?(\d+)?$/.exec(connector);
     if (!match)
         return null;
 
-    const type = match[1].toLowerCase().replace(/-/g, '');
-    const index = match[2] === undefined ? null : parseInt(match[2], 10);
+    const type = match[1].toLowerCase().replaceAll('-', '');
+    const index = match[2] === undefined ? null : Number.parseInt(match[2], 10);
 
     return {type: CONNECTOR_TYPE_ALIASES[type] ?? type, index};
 }
@@ -249,6 +249,172 @@ export function connectorsLooselyMatch(a, b) {
     return keyA.index === keyB.index;
 }
 
+function availableCandidates(resolution) {
+    return resolution.candidates.filter(c => !resolution.claimed.has(c.connector));
+}
+
+function takeCandidate(resolution, index, candidate) {
+    resolution.resolved[index] = candidate;
+    resolution.claimed.add(candidate.connector);
+}
+
+function resolveFullIdentityTier(resolution) {
+    const {savedMonitors} = resolution;
+
+    // Tier 1: full EDID identity.
+    for (let i = 0; i < savedMonitors.length; i++) {
+        const identity = savedMonitors[i].identity ?? {};
+        if (!isCompleteIdentity(identity))
+            continue;
+
+        const matches = availableCandidates(resolution)
+            .filter(c => identityMatches(identity, c));
+        if (matches.length === 1)
+            takeCandidate(resolution, i, matches[0]);
+    }
+}
+
+function resolveVendorProductTier(resolution) {
+    const {savedMonitors} = resolution;
+
+    // Tier 2: vendor + product (+ built-in flag), unambiguous.
+    for (let i = 0; i < savedMonitors.length; i++) {
+        if (resolution.resolved[i])
+            continue;
+
+        const identity = savedMonitors[i].identity ?? {};
+        if (!normalizeText(identity.vendor) || !normalizeText(identity.product))
+            continue;
+
+        const matches = availableCandidates(resolution).filter(c =>
+            identityMatches(identity, c) &&
+            !!c.isBuiltin === !!savedMonitors[i].isBuiltin);
+
+        if (matches.length === 1)
+            takeCandidate(resolution, i, matches[0]);
+    }
+}
+
+function resolveProductTier(resolution) {
+    const {savedMonitors} = resolution;
+
+    // Tier 3: product (+ built-in flag), unambiguous.
+    // This is the tier that upgrades schema v1 layouts, which only stored the
+    // EDID product name as `model`.
+    for (let i = 0; i < savedMonitors.length; i++) {
+        if (resolution.resolved[i])
+            continue;
+
+        const product = normalizeText(savedMonitors[i].identity?.product);
+        if (!product)
+            continue;
+
+        const matches = availableCandidates(resolution).filter(c =>
+            normalizeText(c.product) === product &&
+            !!c.isBuiltin === !!savedMonitors[i].isBuiltin);
+
+        if (matches.length === 1)
+            takeCandidate(resolution, i, matches[0]);
+    }
+}
+
+function resolveExactConnectorTier(resolution) {
+    const {savedMonitors} = resolution;
+
+    // Tier 4: exact connector, as long as the product does not contradict it.
+    for (let i = 0; i < savedMonitors.length; i++) {
+        if (resolution.resolved[i])
+            continue;
+
+        const connector = savedMonitors[i].savedConnector;
+        if (!connector)
+            continue;
+
+        const match = availableCandidates(resolution).find(c =>
+            c.connector === connector && productCompatible(savedMonitors[i], c));
+        if (match)
+            takeCandidate(resolution, i, match);
+    }
+}
+
+function resolveLooseConnectorTier(resolution) {
+    const {savedMonitors} = resolution;
+
+    // Tier 5: loosely matching connector (`DP-7` / `DisplayPort-7`,
+    // `eDP-1` / `eDP`), unambiguous and product-compatible.
+    for (let i = 0; i < savedMonitors.length; i++) {
+        if (resolution.resolved[i])
+            continue;
+
+        const connector = savedMonitors[i].savedConnector;
+        if (!connector)
+            continue;
+
+        const matches = availableCandidates(resolution).filter(c =>
+            connectorsLooselyMatch(connector, c.connector) &&
+            productCompatible(savedMonitors[i], c));
+        if (matches.length === 1)
+            takeCandidate(resolution, i, matches[0]);
+    }
+}
+
+function groupUnresolvedByModel(resolution) {
+    const unresolvedModels = new Map();
+
+    for (let i = 0; i < resolution.savedMonitors.length; i++) {
+        if (resolution.resolved[i])
+            continue;
+
+        const key = modelKey(resolution.savedMonitors[i]);
+        if (!key)
+            continue;
+
+        if (!unresolvedModels.has(key))
+            unresolvedModels.set(key, []);
+        unresolvedModels.get(key).push(i);
+    }
+
+    return unresolvedModels;
+}
+
+function assignModelGroup(resolution, key, savedIndexes) {
+    const candidatesForModel = availableCandidates(resolution)
+        .filter(candidate => modelKey(candidate) === key)
+        .sort((a, b) => String(a.connector)
+            .localeCompare(String(b.connector), undefined, {numeric: true}));
+
+    const assignment = [];
+    const used = new Set();
+
+    for (const savedIndex of savedIndexes) {
+        const candidate = candidatesForModel.find(item =>
+            !used.has(item.connector) &&
+            vendorCompatible(resolution.savedMonitors[savedIndex], item));
+
+        if (!candidate)
+            break;
+
+        used.add(candidate.connector);
+        assignment.push([savedIndex, candidate]);
+    }
+
+    if (assignment.length !== savedIndexes.length)
+        return;
+
+    for (const [savedIndex, candidate] of assignment)
+        takeCandidate(resolution, savedIndex, candidate);
+}
+
+function resolveSameModelTier(resolution) {
+    // Tier 6: deterministic same-model fallback for monitors that expose no
+    // usable serial, or that were replaced with the same model. Sorting by
+    // connector keeps the mapping stable across sessions.
+    const unresolvedModels = groupUnresolvedByModel(resolution);
+
+    for (const [key, savedIndexes] of unresolvedModels)
+        assignModelGroup(resolution, key, savedIndexes);
+}
+
 /**
  * Resolve every saved monitor to a connected state monitor.
  *
@@ -265,147 +431,25 @@ export function connectorsLooselyMatch(a, b) {
  */
 export function resolveIdentities(layout, state) {
     const savedMonitors = Array.isArray(layout?.monitors) ? layout.monitors : [];
-    const candidates = Array.isArray(state?.monitors) ? state.monitors : [];
-    const claimed = new Set();
-    const resolved = new Array(savedMonitors.length).fill(null);
-
-    const available = () => candidates.filter(c => !claimed.has(c.connector));
-
-    const take = (index, candidate) => {
-        resolved[index] = candidate;
-        claimed.add(candidate.connector);
+    const resolution = {
+        savedMonitors,
+        candidates: Array.isArray(state?.monitors) ? state.monitors : [],
+        claimed: new Set(),
+        resolved: new Array(savedMonitors.length).fill(null),
     };
 
-    // Tier 1: full EDID identity.
-    for (let i = 0; i < savedMonitors.length; i++) {
-        const identity = savedMonitors[i].identity ?? {};
-        if (!isCompleteIdentity(identity))
-            continue;
-
-        const matches = available().filter(c => identityMatches(identity, c));
-        if (matches.length === 1)
-            take(i, matches[0]);
-    }
-
-    // Tier 2: vendor + product (+ built-in flag), unambiguous.
-    for (let i = 0; i < savedMonitors.length; i++) {
-        if (resolved[i])
-            continue;
-
-        const identity = savedMonitors[i].identity ?? {};
-        if (!normalizeText(identity.vendor) || !normalizeText(identity.product))
-            continue;
-
-        const matches = available().filter(c =>
-            identityMatches(identity, c) &&
-            !!c.isBuiltin === !!savedMonitors[i].isBuiltin);
-
-        if (matches.length === 1)
-            take(i, matches[0]);
-    }
-
-    // Tier 3: product (+ built-in flag), unambiguous.
-    // This is the tier that upgrades schema v1 layouts, which only stored the
-    // EDID product name as `model`.
-    for (let i = 0; i < savedMonitors.length; i++) {
-        if (resolved[i])
-            continue;
-
-        const product = normalizeText(savedMonitors[i].identity?.product);
-        if (!product)
-            continue;
-
-        const matches = available().filter(c =>
-            normalizeText(c.product) === product &&
-            !!c.isBuiltin === !!savedMonitors[i].isBuiltin);
-
-        if (matches.length === 1)
-            take(i, matches[0]);
-    }
-
-    // Tier 4: exact connector, as long as the product does not contradict it.
-    for (let i = 0; i < savedMonitors.length; i++) {
-        if (resolved[i])
-            continue;
-
-        const connector = savedMonitors[i].savedConnector;
-        if (!connector)
-            continue;
-
-        const match = available().find(c =>
-            c.connector === connector && productCompatible(savedMonitors[i], c));
-        if (match)
-            take(i, match);
-    }
-
-    // Tier 5: loosely matching connector (`DP-7` / `DisplayPort-7`,
-    // `eDP-1` / `eDP`), unambiguous and product-compatible.
-    for (let i = 0; i < savedMonitors.length; i++) {
-        if (resolved[i])
-            continue;
-
-        const connector = savedMonitors[i].savedConnector;
-        if (!connector)
-            continue;
-
-        const matches = available().filter(c =>
-            connectorsLooselyMatch(connector, c.connector) &&
-            productCompatible(savedMonitors[i], c));
-        if (matches.length === 1)
-            take(i, matches[0]);
-    }
-
-    // Tier 6: deterministic same-model fallback for monitors that expose no
-    // usable serial, or that were replaced with the same model. Sorting by
-    // connector keeps the mapping stable across sessions.
-    const unresolvedModels = new Map();
-
-    for (let i = 0; i < savedMonitors.length; i++) {
-        if (resolved[i])
-            continue;
-
-        const key = modelKey(savedMonitors[i]);
-        if (!key)
-            continue;
-
-        if (!unresolvedModels.has(key))
-            unresolvedModels.set(key, []);
-        unresolvedModels.get(key).push(i);
-    }
-
-    for (const [key, savedIndexes] of unresolvedModels) {
-        const candidatesForModel = available()
-            .filter(candidate => modelKey(candidate) === key)
-            .sort((a, b) => String(a.connector)
-                .localeCompare(String(b.connector), undefined, {numeric: true}));
-
-        const assignment = [];
-        const used = new Set();
-
-        for (const savedIndex of savedIndexes) {
-            const candidate = candidatesForModel.find(item =>
-                !used.has(item.connector) &&
-                vendorCompatible(savedMonitors[savedIndex], item));
-
-            if (!candidate)
-                break;
-
-            used.add(candidate.connector);
-            assignment.push([savedIndex, candidate]);
-        }
-
-        if (assignment.length !== savedIndexes.length)
-            continue;
-
-        for (const [savedIndex, candidate] of assignment)
-            take(savedIndex, candidate);
-    }
+    resolveFullIdentityTier(resolution);
+    resolveVendorProductTier(resolution);
+    resolveProductTier(resolution);
+    resolveExactConnectorTier(resolution);
+    resolveLooseConnectorTier(resolution);
+    resolveSameModelTier(resolution);
 
     const missing = [];
     for (let i = 0; i < savedMonitors.length; i++) {
-        if (!resolved[i])
+        if (!resolution.resolved[i])
             missing.push(savedMonitors[i]);
     }
 
-    return {resolved, missing};
+    return {resolved: resolution.resolved, missing};
 }

@@ -27,6 +27,7 @@ import {
 //   onPick(entry, tab)
 //   onTogglePin(entry, tab) -> state | void
 //   onDelete(entry, tab)    -> state | void
+//   onClearHistory()          -> state | void
 //   onOpenPreferences()       (gear button / Ctrl+,)
 //   onClose(tab)
 
@@ -39,6 +40,8 @@ const EDGE_MARGIN = 12;
 const HINT_TEXT = '↑↓ navigate • Enter select • Tab Favorites/History • ' +
     'Ctrl+P pin • Del delete • Ctrl+, settings • Esc close';
 const CONFIRM_DELETE_TEXT = 'Delete this favorite? Press Del again to confirm.';
+const CONFIRM_CLEAR_HISTORY_TEXT = 'Clear all history? Click “Confirm Clear” ' +
+    'again to confirm. Esc cancels.';
 const EMPTY_FAVORITES_TEXT = 'No favorites yet.\n' +
     'Press Ctrl+P on a history item, or add one in Preferences.';
 const EMPTY_HISTORY_TEXT = 'No history yet.\n' +
@@ -78,21 +81,24 @@ function getMonitorContainingPoint(x, y) {
 }
 
 export class ClipboardPicker {
+    _overlay = null;
+    _modalGrab = null;
+    _entry = null;
+    _listBox = null;
+    _scrollView = null;
+    _hintLabel = null;
+    _favoriteTabBtn = null;
+    _historyTabBtn = null;
+    _clearHistoryBtn = null;
+    _state = null;
+    _tab = 'history';
+    _selectedIndex = -1;
+    _confirmDeleteId = null;
+    _confirmClearHistory = false;
+    _closed = true;
+
     constructor(callbacks) {
         this._callbacks = callbacks;
-        this._overlay = null;
-        this._modalGrab = null;
-        this._entry = null;
-        this._listBox = null;
-        this._scrollView = null;
-        this._hintLabel = null;
-        this._favoriteTabBtn = null;
-        this._historyTabBtn = null;
-        this._state = null;
-        this._tab = 'history';
-        this._selectedIndex = -1;
-        this._confirmDeleteId = null;
-        this._closed = true;
     }
 
     get isOpen() {
@@ -111,21 +117,24 @@ export class ClipboardPicker {
         // Placement modes: 'cursor' (next to pointer, centered fallback),
         // 'panel' (centered under the panel icon anchor), 'centered'
         // (panel requested but no usable anchor).
-        this._placementMode = placement === 'panel'
-            ? (anchor ? 'panel' : 'centered')
-            : 'cursor';
+        let placementMode = 'cursor';
+        if (placement === 'panel')
+            placementMode = anchor ? 'panel' : 'centered';
+        this._placementMode = placementMode;
         this._anchor = anchor;
         this._placementPointer = null;
         this._placementMonitor = null;
         this._state = state;
         this._historyEnabled = historyEnabled !== false;
-        this._tab = !this._historyEnabled
-            ? 'favorites'
-            : (initialTab === 'favorites' || initialTab === 'history'
-                ? initialTab
-                : 'history');
+        let tab = 'history';
+        if (!this._historyEnabled)
+            tab = 'favorites';
+        else if (initialTab === 'favorites' || initialTab === 'history')
+            tab = initialTab;
+        this._tab = tab;
         this._selectedIndex = -1;
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
 
         try {
             this._build();
@@ -183,8 +192,12 @@ export class ClipboardPicker {
         // recorded copy shifts indices in the history list).
         const selectedId = this._state ? this._selectedEntry()?.id : null;
         this._state = state;
-        if (this._tab === 'history' && !this._historyEnabled)
+        if (this._tab === 'history' && !this._historyEnabled) {
             this._tab = 'favorites';
+            this._confirmClearHistory = false;
+        }
+        if (!this._state?.history?.length)
+            this._confirmClearHistory = false;
         if (selectedId) {
             const index = this._visibleEntries()
                 .findIndex(entry => entry.id === selectedId);
@@ -262,9 +275,11 @@ export class ClipboardPicker {
         this._hintLabel = null;
         this._favoriteTabBtn = null;
         this._historyTabBtn = null;
+        this._clearHistoryBtn = null;
         this._state = null;
         this._selectedIndex = -1;
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
     }
 
     _visibleEntries() {
@@ -302,9 +317,7 @@ export class ClipboardPicker {
         return label;
     }
 
-    _build() {
-        const stageWidth = global.stage.width;
-        const stageHeight = global.stage.height;
+    _resolveBuildPlacement(stageWidth) {
         // Resolve placement: panel-icon anchor, live pointer, or centered
         // fallback. Positioning itself is deferred to _positionPanel()
         // after the first render (see show()).
@@ -321,8 +334,7 @@ export class ClipboardPicker {
         }
         this._placementPointer = pointer;
         this._placementMonitor = monitor;
-        const useDirectPlacement = this._placementMode === 'panel' ||
-            pointer !== null;
+
         const panelWidth = Math.max(
             280, Math.min(PANEL_WIDTH, stageWidth - PANEL_MARGIN));
         this._panelWidth = panelWidth;
@@ -330,6 +342,155 @@ export class ClipboardPicker {
         // list viewport before it would push the panel past the bottom.
         const listHeight = Math.max(
             120, Math.min(LIST_HEIGHT, monitor.height - 240));
+
+        return {
+            monitor,
+            panelWidth,
+            listHeight,
+            useDirectPlacement: this._placementMode === 'panel' ||
+                pointer !== null,
+        };
+    }
+
+    _buildHeaderRow(panel) {
+        const header = new St.BoxLayout({
+            style_class: 'cp-header',
+            x_expand: true,
+        });
+        panel.add_child(header);
+
+        const title = new St.Label({
+            text: 'Clipboard Picker',
+            style_class: 'cp-title',
+            x_align: Clutter.ActorAlign.CENTER,
+            x_expand: true,
+        });
+        header.add_child(title);
+
+        // Gear button: closes the picker and opens Preferences (same
+        // action as Ctrl+, and as "Preferences…" in the panel menu).
+        const settingsBtn = new St.Button({
+            style_class: 'cp-row-btn cp-settings-btn',
+            can_focus: false,
+            y_align: Clutter.ActorAlign.CENTER,
+            child: new St.Icon({
+                icon_name: 'preferences-system-symbolic',
+                icon_size: 16,
+            }),
+        });
+        try {
+            settingsBtn.set_tooltip_text?.('Settings');
+        } catch {
+            // Tooltip API unavailable on this Shell version; the gear
+            // icon and the Ctrl+, hint still communicate the action.
+        }
+        settingsBtn.connect('button-press-event', () => {
+            this._openPreferences();
+            return Clutter.EVENT_STOP;
+        });
+        header.add_child(settingsBtn);
+    }
+
+    _buildSearchEntry(panel) {
+        const entry = new St.Entry({
+            style_class: 'cp-search',
+            hint_text: 'Search clipboard…',
+            can_focus: true,
+            x_expand: true,
+        });
+        // 'text-changed'/'activate' live on the inner ClutterText
+        // (entry.clutter_text), not on St.Entry itself (verified on
+        // GNOME Shell 46). Try the ClutterText first, St.Entry as fallback.
+        const textActor = entry.clutter_text ?? entry;
+        const onTextChanged = () => {
+            if (this._closed)
+                return;
+            this._selectedIndex = -1;
+            this._confirmDeleteId = null;
+            this._confirmClearHistory = false;
+            this._render();
+        };
+        try {
+            textActor.connect('text-changed', onTextChanged);
+        } catch (e) {
+            try {
+                entry.connect('text-changed', onTextChanged);
+            } catch (error_) {
+                console.error('[clipboard-picker] could not connect ' +
+                    `text-changed: ${error_.message}`);
+            }
+        }
+        try {
+            textActor.connect('activate', () => this._pickSelected());
+        } catch {
+            try {
+                entry.connect('activate', () => this._pickSelected());
+            } catch {
+                // The overlay key-press handler also handles Enter.
+            }
+        }
+        panel.add_child(entry);
+        this._entry = entry;
+        return entry;
+    }
+
+
+    _buildTabsRow(panel) {
+        // Tabs row (History tab hidden entirely when history is disabled).
+        const tabsBox = new St.BoxLayout({
+            style_class: 'cp-tabs',
+            x_expand: true,
+        });
+        panel.add_child(tabsBox);
+
+        this._favoriteTabBtn = new St.Button({
+            style_class: 'cp-tab',
+            label: 'Favorites',
+            x_expand: true,
+            can_focus: false,
+        });
+        this._favoriteTabBtn.connect('clicked', () => this._switchTab('favorites'));
+        tabsBox.add_child(this._favoriteTabBtn);
+
+        if (this._historyEnabled) {
+            this._historyTabBtn = new St.Button({
+                style_class: 'cp-tab',
+                label: 'History',
+                x_expand: true,
+                can_focus: false,
+            });
+            this._historyTabBtn.connect('clicked', () => this._switchTab('history'));
+            tabsBox.add_child(this._historyTabBtn);
+
+            // Clear-history button at the right end of the tabs row,
+            // after the History tab. Visibility/label are refreshed in
+            // _renderTabs(): shown only on the History tab while
+            // history is non-empty. Destructive, so it uses a two-step
+            // inline confirm (see _clearHistory()).
+            this._clearHistoryBtn = new St.Button({
+                style_class: 'cp-clear-history-btn',
+                label: 'Clear History',
+                can_focus: false,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            try {
+                this._clearHistoryBtn.set_tooltip_text?.(
+                    'Delete all clipboard history (favorites are kept)');
+            } catch {
+                // Tooltip API unavailable; the label is self-explanatory.
+            }
+            this._clearHistoryBtn.connect('clicked', () => {
+                this._clearHistory();
+            });
+            tabsBox.add_child(this._clearHistoryBtn);
+        }
+    }
+
+    _build() {
+        const stageWidth = global.stage.width;
+        const stageHeight = global.stage.height;
+        const {monitor, panelWidth, listHeight, useDirectPlacement} =
+            this._resolveBuildPlacement(stageWidth);
 
         const overlay = new St.Widget({
             reactive: true,
@@ -386,108 +547,11 @@ export class ClipboardPicker {
         else
             overlay.add_child(panel);
 
-        const header = new St.BoxLayout({
-            style_class: 'cp-header',
-            x_expand: true,
-        });
-        panel.add_child(header);
+        this._buildHeaderRow(panel);
 
-        const title = new St.Label({
-            text: 'Clipboard Picker',
-            style_class: 'cp-title',
-            x_align: Clutter.ActorAlign.CENTER,
-            x_expand: true,
-        });
-        header.add_child(title);
+        const entry = this._buildSearchEntry(panel);
 
-        // Gear button: closes the picker and opens Preferences (same
-        // action as Ctrl+, and as "Preferences…" in the panel menu).
-        const settingsBtn = new St.Button({
-            style_class: 'cp-row-btn cp-settings-btn',
-            can_focus: false,
-            y_align: Clutter.ActorAlign.CENTER,
-            child: new St.Icon({
-                icon_name: 'preferences-system-symbolic',
-                icon_size: 16,
-            }),
-        });
-        try {
-            settingsBtn.set_tooltip_text?.('Settings');
-        } catch {
-            // Tooltip API unavailable on this Shell version; the gear
-            // icon and the Ctrl+, hint still communicate the action.
-        }
-        settingsBtn.connect('button-press-event', () => {
-            this._openPreferences();
-            return Clutter.EVENT_STOP;
-        });
-        header.add_child(settingsBtn);
-
-        const entry = new St.Entry({
-            style_class: 'cp-search',
-            hint_text: 'Search clipboard…',
-            can_focus: true,
-            x_expand: true,
-        });
-        // 'text-changed'/'activate' live on the inner ClutterText
-        // (entry.clutter_text), not on St.Entry itself (verified on
-        // GNOME Shell 46). Try the ClutterText first, St.Entry as fallback.
-        const textActor = entry.clutter_text ?? entry;
-        const onTextChanged = () => {
-            if (this._closed)
-                return;
-            this._selectedIndex = -1;
-            this._confirmDeleteId = null;
-            this._render();
-        };
-        try {
-            textActor.connect('text-changed', onTextChanged);
-        } catch (e) {
-            try {
-                entry.connect('text-changed', onTextChanged);
-            } catch (e2) {
-                console.error('[clipboard-picker] could not connect ' +
-                    `text-changed: ${e2.message}`);
-            }
-        }
-        try {
-            textActor.connect('activate', () => this._pickSelected());
-        } catch {
-            try {
-                entry.connect('activate', () => this._pickSelected());
-            } catch {
-                // The overlay key-press handler also handles Enter.
-            }
-        }
-        panel.add_child(entry);
-        this._entry = entry;
-
-        // Tabs row (History tab hidden entirely when history is disabled).
-        const tabsBox = new St.BoxLayout({
-            style_class: 'cp-tabs',
-            x_expand: true,
-        });
-        panel.add_child(tabsBox);
-
-        this._favoriteTabBtn = new St.Button({
-            style_class: 'cp-tab',
-            label: 'Favorites',
-            x_expand: true,
-            can_focus: false,
-        });
-        this._favoriteTabBtn.connect('clicked', () => this._switchTab('favorites'));
-        tabsBox.add_child(this._favoriteTabBtn);
-
-        if (this._historyEnabled) {
-            this._historyTabBtn = new St.Button({
-                style_class: 'cp-tab',
-                label: 'History',
-                x_expand: true,
-                can_focus: false,
-            });
-            this._historyTabBtn.connect('clicked', () => this._switchTab('history'));
-            tabsBox.add_child(this._historyTabBtn);
-        }
+        this._buildTabsRow(panel);
 
         this._scrollView = new St.ScrollView({
             style_class: 'cp-list-scroll',
@@ -532,6 +596,7 @@ export class ClipboardPicker {
         this._tab = tab;
         this._selectedIndex = -1;
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
         this._render();
         this._entry?.grab_key_focus();
     }
@@ -583,6 +648,7 @@ export class ClipboardPicker {
             console.error(`[clipboard-picker] toggle pin failed: ${e.message}`);
         }
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
         this._render();
         this._entry?.grab_key_focus();
     }
@@ -596,12 +662,14 @@ export class ClipboardPicker {
         if (this._tab === 'favorites') {
             if (this._confirmDeleteId !== entry.id) {
                 this._confirmDeleteId = entry.id;
+                this._confirmClearHistory = false;
                 this._render();
                 return;
             }
         }
 
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
         try {
             const state = this._callbacks.onDelete?.(entry, this._tab);
             if (state)
@@ -610,6 +678,45 @@ export class ClipboardPicker {
             console.error(`[clipboard-picker] delete failed: ${e.message}`);
         }
         this._render();
+        this._entry?.grab_key_focus();
+    }
+
+    _clearHistory() {
+        if (this._closed || this._tab !== 'history' ||
+            !this._historyEnabled || !this._state?.history?.length)
+            return;
+
+        // Destructive bulk action: first click arms the inline confirm
+        // (button turns into "Confirm Clear" and the hint explains);
+        // a second click wipes history. Favorites are always kept.
+        // Esc, tab switch, typing, or moving the selection disarms it.
+        if (!this._confirmClearHistory) {
+            this._confirmClearHistory = true;
+            this._confirmDeleteId = null;
+            this._render();
+            this._entry?.grab_key_focus();
+            return;
+        }
+
+        this._confirmClearHistory = false;
+        let alreadyRefreshed = false;
+        try {
+            const state = this._callbacks.onClearHistory?.();
+            if (state) {
+                // The extension's onClearHistory already called
+                // refreshState(state) with this same object, which
+                // assigned this._state and rendered it; skip the
+                // picker-side assign/render to avoid rendering twice.
+                alreadyRefreshed = state === this._state;
+                if (!alreadyRefreshed)
+                    this._state = state;
+            }
+        } catch (e) {
+            console.error(`[clipboard-picker] clear history failed: ${e.message}`);
+        }
+        this._selectedIndex = -1;
+        if (!alreadyRefreshed)
+            this._render();
         this._entry?.grab_key_focus();
     }
 
@@ -625,7 +732,37 @@ export class ClipboardPicker {
                 entries.length;
         }
         this._confirmDeleteId = null;
+        this._confirmClearHistory = false;
         this._render();
+    }
+
+    _handleEscapeKey() {
+        if (this._confirmClearHistory) {
+            this._confirmClearHistory = false;
+            this._render();
+        } else if (this._confirmDeleteId) {
+            this._confirmDeleteId = null;
+            this._render();
+        } else {
+            this.close();
+        }
+        return Clutter.EVENT_STOP;
+    }
+
+    _handleDeleteKey(ctrl) {
+        const query = this._entry?.get_text() ?? '';
+        // Plain Delete edits the search text unless the search is
+        // empty; Ctrl+Delete always deletes the selected entry.
+        if (!ctrl && query !== '')
+            return Clutter.EVENT_PROPAGATE;
+        this._deleteEntry();
+        return Clutter.EVENT_STOP;
+    }
+
+    _handleTabKey() {
+        if (this._historyTabBtn)
+            this._switchTab(this._tab === 'favorites' ? 'history' : 'favorites');
+        return Clutter.EVENT_STOP;
     }
 
     _onKeyPressEvent(event) {
@@ -636,21 +773,11 @@ export class ClipboardPicker {
         const modifiers = event.get_state() ?? 0;
         const ctrl = (modifiers & Clutter.ModifierType.CONTROL_MASK) !== 0;
 
-        if (keysym === Clutter.KEY_Escape) {
-            if (this._confirmDeleteId) {
-                this._confirmDeleteId = null;
-                this._render();
-            } else {
-                this.close();
-            }
-            return Clutter.EVENT_STOP;
-        }
+        if (keysym === Clutter.KEY_Escape)
+            return this._handleEscapeKey();
         if (keysym === Clutter.KEY_Tab ||
-            keysym === Clutter.KEY_ISO_Left_Tab) {
-            if (this._historyTabBtn)
-                this._switchTab(this._tab === 'favorites' ? 'history' : 'favorites');
-            return Clutter.EVENT_STOP;
-        }
+            keysym === Clutter.KEY_ISO_Left_Tab)
+            return this._handleTabKey();
         if (keysym === Clutter.KEY_Down) {
             this._moveSelection(1);
             return Clutter.EVENT_STOP;
@@ -672,23 +799,13 @@ export class ClipboardPicker {
             this._openPreferences();
             return Clutter.EVENT_STOP;
         }
-        if (keysym === Clutter.KEY_Delete) {
-            const query = this._entry?.get_text() ?? '';
-            // Plain Delete edits the search text unless the search is
-            // empty; Ctrl+Delete always deletes the selected entry.
-            if (!ctrl && query !== '')
-                return Clutter.EVENT_PROPAGATE;
-            this._deleteEntry();
-            return Clutter.EVENT_STOP;
-        }
+        if (keysym === Clutter.KEY_Delete)
+            return this._handleDeleteKey(ctrl);
 
         return Clutter.EVENT_PROPAGATE;
     }
 
-    _render() {
-        if (this._closed || !this._listBox || !this._state)
-            return;
-
+    _renderTabs() {
         if (this._favoriteTabBtn) {
             this._favoriteTabBtn.style_class = this._tab === 'favorites'
                 ? 'cp-tab cp-tab-active'
@@ -699,44 +816,86 @@ export class ClipboardPicker {
                 ? 'cp-tab cp-tab-active'
                 : 'cp-tab';
         }
-        if (this._hintLabel) {
-            this._hintLabel.text = this._confirmDeleteId
-                ? CONFIRM_DELETE_TEXT
-                : HINT_TEXT;
+        if (this._clearHistoryBtn) {
+            const hasHistory = (this._state.history?.length ?? 0) > 0;
+            this._clearHistoryBtn.visible =
+                this._tab === 'history' && this._historyEnabled && hasHistory;
+            this._clearHistoryBtn.label = this._confirmClearHistory
+                ? 'Confirm Clear'
+                : 'Clear History';
+            this._clearHistoryBtn.style_class = this._confirmClearHistory
+                ? 'cp-clear-history-btn cp-clear-history-confirm'
+                : 'cp-clear-history-btn';
         }
+    }
 
+    _renderHint() {
+        if (!this._hintLabel)
+            return;
+
+        if (this._confirmClearHistory)
+            this._hintLabel.text = CONFIRM_CLEAR_HISTORY_TEXT;
+        else if (this._confirmDeleteId)
+            this._hintLabel.text = CONFIRM_DELETE_TEXT;
+        else
+            this._hintLabel.text = HINT_TEXT;
+    }
+
+    _clearListRows() {
         let child = this._listBox.get_first_child();
         while (child) {
             const next = child.get_next_sibling();
             this._listBox.remove_child(child);
+            // Rows and the empty-list label are freshly built on every
+            // render (see _renderEntries/_renderEmptyList) and never
+            // reused, so destroy the detached actor and its handlers
+            // instead of leaving it for GC finalization.
+            child.destroy();
             child = next;
         }
+    }
 
-        const entries = this._visibleEntries();
-        if (this._selectedIndex >= entries.length)
-            this._selectedIndex = entries.length - 1;
+    _emptyListText() {
+        const query = this._entry?.get_text().trim() ?? '';
+        if (query !== '')
+            return `No matches for “${query}”.`;
+        if (this._tab === 'favorites')
+            return EMPTY_FAVORITES_TEXT;
+        if (!this._historyEnabled)
+            return HISTORY_DISABLED_TEXT;
+        return EMPTY_HISTORY_TEXT;
+    }
 
-        if (entries.length === 0) {
-            const query = this._entry?.get_text().trim() ?? '';
-            let text;
-            if (query !== '')
-                text = `No matches for “${query}”.`;
-            else if (this._tab === 'favorites')
-                text = EMPTY_FAVORITES_TEXT;
-            else if (!this._historyEnabled)
-                text = HISTORY_DISABLED_TEXT;
-            else
-                text = EMPTY_HISTORY_TEXT;
+    _renderEmptyList() {
+        this._listBox.add_child(new St.Label({
+            text: this._emptyListText(),
+            style_class: 'cp-empty',
+            x_align: Clutter.ActorAlign.CENTER,
+            x_expand: true,
+        }));
+    }
 
-            this._listBox.add_child(new St.Label({
-                text,
-                style_class: 'cp-empty',
-                x_align: Clutter.ActorAlign.CENTER,
-                x_expand: true,
-            }));
-            return;
-        }
+    _scrollSelectedRowIntoView(selectedRow) {
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            if (this._closed || !this._scrollView)
+                return GLib.SOURCE_REMOVE;
+            try {
+                const box = selectedRow.get_allocation_box();
+                const adjustment = this._scrollView.get_vadjustment();
+                if (!adjustment)
+                    return GLib.SOURCE_REMOVE;
+                if (box.y1 < adjustment.value)
+                    adjustment.value = box.y1;
+                else if (box.y2 > adjustment.value + adjustment.page_size)
+                    adjustment.value = box.y2 - adjustment.page_size;
+            } catch {
+                // Layout not settled yet; scrolling is best-effort.
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
 
+    _renderEntries(entries) {
         if (this._selectedIndex < 0)
             this._selectedIndex = 0;
 
@@ -748,25 +907,28 @@ export class ClipboardPicker {
                 selectedRow = row;
         });
 
-        if (selectedRow) {
-            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                if (this._closed || !this._scrollView)
-                    return GLib.SOURCE_REMOVE;
-                try {
-                    const box = selectedRow.get_allocation_box();
-                    const adjustment = this._scrollView.get_vadjustment();
-                    if (!adjustment)
-                        return GLib.SOURCE_REMOVE;
-                    if (box.y1 < adjustment.value)
-                        adjustment.value = box.y1;
-                    else if (box.y2 > adjustment.value + adjustment.page_size)
-                        adjustment.value = box.y2 - adjustment.page_size;
-                } catch {
-                    // Layout not settled yet; scrolling is best-effort.
-                }
-                return GLib.SOURCE_REMOVE;
-            });
+        if (selectedRow)
+            this._scrollSelectedRowIntoView(selectedRow);
+    }
+
+    _render() {
+        if (this._closed || !this._listBox || !this._state)
+            return;
+
+        this._renderTabs();
+        this._renderHint();
+        this._clearListRows();
+
+        const entries = this._visibleEntries();
+        if (this._selectedIndex >= entries.length)
+            this._selectedIndex = entries.length - 1;
+
+        if (entries.length === 0) {
+            this._renderEmptyList();
+            return;
         }
+
+        this._renderEntries(entries);
     }
 
     _buildRow(entry, index) {
@@ -797,6 +959,8 @@ export class ClipboardPicker {
             if (this._closed || this._selectedIndex === index)
                 return Clutter.EVENT_PROPAGATE;
             this._selectedIndex = index;
+            this._confirmDeleteId = null;
+            this._confirmClearHistory = false;
             this._render();
             return Clutter.EVENT_PROPAGATE;
         });
