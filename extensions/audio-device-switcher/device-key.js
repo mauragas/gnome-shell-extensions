@@ -132,8 +132,11 @@ export function isLegacyPortBasedKey(storedKey, direction) {
     // follows it (`port` is trimmed above, so a non-empty remainder is
     // equivalent to the old `\s*.+` tail without the backtracking regex).
     const lowerPort = port.toLowerCase();
-    const inputPrefix = lowerPort.startsWith('[input]') ? '[input]'
-        : lowerPort.startsWith('[in]') ? '[in]' : null;
+    let inputPrefix = null;
+    if (lowerPort.startsWith('[input]'))
+        inputPrefix = '[input]';
+    else if (lowerPort.startsWith('[in]'))
+        inputPrefix = '[in]';
     return inputPrefix !== null && lowerPort.slice(inputPrefix.length).trim() !== '';
 }
 

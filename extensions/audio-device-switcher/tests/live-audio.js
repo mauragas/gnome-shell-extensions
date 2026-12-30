@@ -1,9 +1,11 @@
 import {execFileSync} from 'node:child_process';
 
 function runWpctl(args) {
-    // Pin PATH to fixed system directories instead of inheriting a
-    // potentially writable/relative PATH from the environment.
-    return execFileSync('wpctl', args, {
+    // Invoke wpctl by absolute path (never a bare name resolved through
+    // PATH) and pin PATH to fixed system directories instead of
+    // inheriting a potentially writable/relative PATH from the
+    // environment.
+    return execFileSync('/usr/bin/wpctl', args, {
         encoding: 'utf8',
         env: {...process.env, PATH: '/usr/bin:/bin'},
     });
@@ -11,6 +13,25 @@ function runWpctl(args) {
 
 function escapeRegExp(value) {
     return value.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+}
+
+function stripVolumeSuffix(name) {
+    // Remove a trailing " [vol: …]" suffix (wpctl annotates volumes that
+    // way) with plain string scans instead of a regex, whose quantified
+    // character class backtracked on long device names.
+    const trimmed = name.trimEnd();
+    const volIndex = trimmed.lastIndexOf('[vol:');
+    if (volIndex <= 0 || !trimmed.endsWith(']'))
+        return trimmed;
+
+    if (!/\s/.test(trimmed[volIndex - 1]))
+        return trimmed;
+
+    const volume = trimmed.slice(volIndex + '[vol:'.length, -1);
+    if (!volume || volume.includes(']'))
+        return trimmed;
+
+    return trimmed.slice(0, volIndex).trimEnd();
 }
 
 function parseStatusEntries(output, sectionName) {
@@ -42,17 +63,18 @@ function parseStatusEntries(output, sectionName) {
         if (currentSection !== sectionName)
             continue;
 
-        // Greedy capture of the name, then strip a trailing "[vol: …]"
-        // suffix; the earlier non-greedy group plus optional suffix and
-        // trailing `\s*` backtracked heavily on long device names.
-        const entryMatch = line.match(/^\s*│\s*(\*)?\s*(\d+)\.\s+(.+)$/u);
+        // One whitespace run before the optional '*' marker (captured
+        // with its trailing spaces): splitting that run across two
+        // `\s*` quantifiers around an optional group backtracked
+        // super-linearly on long device names.
+        const entryMatch = line.match(/^\s*│\s*(\*\s*)?(\d+)\.\s+(.+)$/u);
         if (!entryMatch)
             continue;
 
         entries.push({
             id: Number.parseInt(entryMatch[2], 10),
             isDefault: !!entryMatch[1],
-            listedName: entryMatch[3].replace(/\s+\[vol:[^\]]+\]\s*$/u, '').trim(),
+            listedName: stripVolumeSuffix(entryMatch[3]).trim(),
         });
     }
 

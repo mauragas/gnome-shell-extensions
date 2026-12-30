@@ -1,0 +1,6 @@
+{
+    // LICENSE is plain text, not Markdown. VS Code classifies it as
+    // Markdown, which would otherwise flag the canonical MIT text with
+    // MD041 (first line should be a top-level heading).
+    "ignores": ["LICENSE"]
+}

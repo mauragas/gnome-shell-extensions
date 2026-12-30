@@ -11,9 +11,13 @@ export function parseColonFile(text) {
         // backtracking over the non-greedy key) is needed.
         const colonIndex = line.indexOf(':');
         const tabIndex = line.indexOf('\t');
-        const separatorIndex = colonIndex === -1 ? tabIndex
-            : tabIndex === -1 ? colonIndex
-                : Math.min(colonIndex, tabIndex);
+        let separatorIndex;
+        if (colonIndex === -1)
+            separatorIndex = tabIndex;
+        else if (tabIndex === -1)
+            separatorIndex = colonIndex;
+        else
+            separatorIndex = Math.min(colonIndex, tabIndex);
         if (separatorIndex === -1)
             continue;
 

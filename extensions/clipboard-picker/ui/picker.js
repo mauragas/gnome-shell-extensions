@@ -748,6 +748,12 @@ export class ClipboardPicker {
         return Clutter.EVENT_STOP;
     }
 
+    _handleTabKey() {
+        if (this._historyTabBtn)
+            this._switchTab(this._tab === 'favorites' ? 'history' : 'favorites');
+        return Clutter.EVENT_STOP;
+    }
+
     _onKeyPressEvent(event) {
         if (this._closed)
             return Clutter.EVENT_PROPAGATE;
@@ -759,11 +765,8 @@ export class ClipboardPicker {
         if (keysym === Clutter.KEY_Escape)
             return this._handleEscapeKey();
         if (keysym === Clutter.KEY_Tab ||
-            keysym === Clutter.KEY_ISO_Left_Tab) {
-            if (this._historyTabBtn)
-                this._switchTab(this._tab === 'favorites' ? 'history' : 'favorites');
-            return Clutter.EVENT_STOP;
-        }
+            keysym === Clutter.KEY_ISO_Left_Tab)
+            return this._handleTabKey();
         if (keysym === Clutter.KEY_Down) {
             this._moveSelection(1);
             return Clutter.EVENT_STOP;
